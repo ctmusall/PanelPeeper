@@ -414,6 +414,34 @@ impl Db {
         Ok(self.0.last_insert_rowid())
     }
 
+    /// Library series for a download. Runs of the same name stay apart: the series linked to this tracker run,
+    /// else a same-titled one that is unlinked (or this download has no run) and began no later than `year`;
+    /// else a new series, titled "Name (year)" when the plain name is taken.
+    pub fn download_series(&self, s: &SeriesMeta, metron: Option<i64>, year: Option<i64>) -> rusqlite::Result<i64> {
+        if let Some(m) = metron
+            && let Some(id) = self.0.query_row("SELECT id FROM series WHERE metron_id=?", [m], |r| r.get(0)).optional()?
+        {
+            return Ok(id);
+        }
+        let mut st = self.0.prepare(
+            "SELECT id, year FROM series WHERE source_url IS NULL AND (metron_id IS NULL OR ?2 IS NULL)
+             AND (title=?1 COLLATE NOCASE OR title LIKE ?1 || ' (%)') ORDER BY id",
+        )?;
+        let same: Vec<(i64, String)> = st.query_map(params![s.title, metron], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let began = |sy: &str| sy.get(..4).and_then(|y| y.parse::<i64>().ok());
+        // The run that began closest before this year.
+        let best = same.iter().filter(|(_, sy)| !matches!((year, began(sy)), (Some(y), Some(b)) if y < b - 1)).max_by_key(|(_, sy)| began(sy));
+        if let Some((id, _)) = best {
+            return self.upsert_series(&SeriesMeta { title: self.series_meta(*id).map(|m| m.title).unwrap_or_default(), ..s.clone() });
+        }
+        let taken: bool = self.0.query_row("SELECT EXISTS(SELECT 1 FROM series WHERE title=? COLLATE NOCASE)", [&s.title], |r| r.get(0))?;
+        let title = match year {
+            Some(y) if taken => format!("{} ({y})", s.title),
+            _ => s.title.clone(),
+        };
+        self.upsert_series(&SeriesMeta { title, ..s.clone() })
+    }
+
     pub fn add_comic(&self, series_id: Option<i64>, info: &ComicInfo, path: &str, format: &str, chapter_id: Option<&str>) -> rusqlite::Result<i64> {
         self.0.execute(
             "INSERT INTO comics(series_id, number, title, path, format, page_count, added, source_chapter_id, writer, penciller, summary)
@@ -672,6 +700,20 @@ mod tests {
         assert_eq!(db.series_meta(sid).unwrap().description, "Space opera.");
         db.fill_series_creators(sid, "BKV", "", false).unwrap();
         assert_eq!(db.comics().unwrap().iter().filter(|c| c.writer == "BKV").count(), 2, "overwrite when asked");
+    }
+
+    #[test]
+    fn downloads_of_runs_with_one_name_stay_apart() {
+        let db = Db::memory().unwrap();
+        let meta = SeriesMeta { title: "Teenage Mutant Ninja Turtles".into(), source: "getcomics".into(), ..Default::default() };
+        let new_run = db.download_series(&SeriesMeta { year: "2024".into(), ..meta.clone() }, None, Some(2024)).unwrap();
+        assert_eq!(db.download_series(&meta, None, Some(2026)).unwrap(), new_run, "a later issue of the same run");
+        let old_run = db.download_series(&SeriesMeta { year: "2011".into(), ..meta.clone() }, Some(5785), Some(2011)).unwrap();
+        assert_ne!(old_run, new_run, "a run that began years before is another series");
+        assert_eq!(db.series_meta(old_run).unwrap().title, "Teenage Mutant Ninja Turtles (2011)");
+        db.link_series(old_run, 5785);
+        assert_eq!(db.download_series(&meta, Some(5785), Some(2011)).unwrap(), old_run, "found by its tracker run");
+        assert_eq!(db.download_series(&meta, None, Some(2013)).unwrap(), old_run, "unlinked: the run that began closest before");
     }
 
     #[test]

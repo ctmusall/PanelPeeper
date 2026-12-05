@@ -563,7 +563,7 @@ impl App {
                                     Some(Next::Download | Next::Retry) => download = Some((item.url.clone(), item.title.clone())),
                                     Some(Next::Cancel) => cancel = Some(item.url.clone()),
                                     Some(Next::Read) => read = st.comic,
-                                    Some(Next::Want) | None => {}
+                                    Some(Next::Want | Next::Find | Next::AddFile) | None => {}
                                 }
                                 let resp = resp.on_hover_text(&item.title);
                                 // Right-click or long-press (touch).
@@ -577,8 +577,11 @@ impl App {
                                     }
                                 });
                                 if resp.clicked() {
+                                    // A series card opens its tracker page, the one place with every issue of one run;
+                                    // without a tracker token, the site's posts of that name.
                                     match group {
-                                        Some(name) => open_group = Some(name.clone()),
+                                        Some(name) if self.metron_token.trim().is_empty() => open_group = Some(name.clone()),
+                                        Some(_) => see_series = Some((item.url.clone(), pull_title.clone())),
                                         None => open = Some(item.url.clone()),
                                     }
                                 }
@@ -788,7 +791,7 @@ impl App {
                                     Some(Next::Download | Next::Retry) => queue.push(issue.clone()),
                                     Some(Next::Cancel) => cancels.push(crate::dl_key(&series, issue)),
                                     Some(Next::Read) => open = st.comic,
-                                    Some(Next::Want) | None => {}
+                                    Some(Next::Want | Next::Find | Next::AddFile) | None => {}
                                 }
                             })
                         })

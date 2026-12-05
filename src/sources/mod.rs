@@ -5,7 +5,7 @@ mod getcomics;
 pub mod mangadex;
 pub mod metron_src;
 pub mod weebcentral;
-pub use getcomics::find_issue;
+pub use getcomics::{find_issue, in_range, packs};
 
 use std::sync::OnceLock;
 use std::time::Duration;

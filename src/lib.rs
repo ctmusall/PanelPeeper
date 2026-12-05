@@ -210,6 +210,8 @@ enum Msg {
     Manga(i64, Result<anilist::Manga, String>),
     /// GetComics lookup for a Metron issue: (issue, automatic?, post found).
     Found(Box<metron::MIssue>, bool, Result<Option<SeriesInfo>, String>),
+    /// A tracker series' pack posts on GetComics.
+    Packs(i64, Result<Vec<SeriesInfo>, String>),
     /// Books found on a network folder (URLs).
     RemoteListed(Result<Vec<String>, String>),
     /// Books found in the library folder by a background scan.
@@ -742,7 +744,7 @@ impl App {
                     }
                 }
                 Msg::RemoteDone(id, download, res) => self.on_remote_done(ctx, id, download, res),
-                m @ (Msg::MWeek(..) | Msg::MSeries(..) | Msg::MSearch(..) | Msg::MIssueDetail(..) | Msg::Found(..) | Msg::Manga(..) | Msg::PullFound(..)) => {
+                m @ (Msg::MWeek(..) | Msg::MSeries(..) | Msg::MSearch(..) | Msg::MIssueDetail(..) | Msg::Found(..) | Msg::Packs(..) | Msg::Manga(..) | Msg::PullFound(..)) => {
                     self.on_metron_msg(ctx, m)
                 }
             }
@@ -1354,6 +1356,7 @@ impl App {
             Read(bool),
             Open(i64),
             Download(metron::MIssue),
+            AddFile(metron::MIssue),
             Cancel(i64),
             Series,
         }
@@ -1382,7 +1385,8 @@ impl App {
                     ui.label(format!("Next: {} #{}", is.series_name, is.number));
                     match widgets::state_pill(ui, &st.file, st.read, None) {
                         Some(Next::Read) => act = st.comic.map(Act::Open),
-                        Some(Next::Download | Next::Retry) => act = Some(Act::Download(is.clone())),
+                        Some(Next::Download | Next::Retry | Next::Find) => act = Some(Act::Download(is.clone())),
+                        Some(Next::AddFile) => act = Some(Act::AddFile(is.clone())),
                         Some(Next::Cancel) => act = Some(Act::Cancel(is.id)),
                         Some(Next::Want) => {}
                         None => {
@@ -1414,6 +1418,7 @@ impl App {
             }
             Some(Act::Open(other)) => self.open_comic(ctx, other),
             Some(Act::Download(is)) => self.find_and_download(ctx, is, false),
+            Some(Act::AddFile(is)) => self.add_file_for(ctx, &is),
             Some(Act::Cancel(issue)) => self.cancel_issue(issue),
             Some(Act::Series) => {
                 self.reader = None;
@@ -1936,7 +1941,9 @@ fn record_import(db: &Db, item: &ImportItem, dl: Option<&DownloadContext>) -> Re
         if let Some((ms, mi)) = dl.and_then(|d| d.metron)
             && let Some((id, series_id)) = db.comic_by_path(&path)
         {
-            db.link_comic(id, mi);
+            if dl.is_some_and(|d| !d.issue.number.is_empty()) {
+                db.link_comic(id, mi);
+            }
             if let Some(sid) = series_id {
                 db.link_series(sid, ms);
             }
@@ -1972,7 +1979,21 @@ fn record_import(db: &Db, item: &ImportItem, dl: Option<&DownloadContext>) -> Re
         ),
         None => (None, None),
     };
-    let series_id = series.map(|s| db.upsert_series(&s)).transpose().map_err(|e| format!("Database error: {e}"))?;
+    // The tracker run: from the tracker page, else the run this post was linked to. Its start year keeps
+    // runs of the same name apart; without one, the year in the post's title.
+    let run = dl.and_then(|d| d.metron.map(|m| m.0).or_else(|| db.source_link(&d.series.url)));
+    let year = run.and_then(|r| db.series_info(r)).map(|(s, _)| s.year_began).filter(|y| *y > 0).or_else(|| dl.and_then(|d| sources::title_year(&d.issue.title)));
+    let series_id = match (series, dl) {
+        (Some(mut s), Some(_)) => {
+            if let Some(y) = year {
+                s.year = y.to_string();
+            }
+            Some(db.download_series(&s, run, year))
+        }
+        (s, _) => s.map(|s| db.upsert_series(&s)),
+    }
+    .transpose()
+    .map_err(|e| format!("Database error: {e}"))?;
     if let Some(d) = dl {
         if info.summary.is_empty() {
             info.summary = d.series.description.clone();
@@ -1982,11 +2003,12 @@ fn record_import(db: &Db, item: &ImportItem, dl: Option<&DownloadContext>) -> Re
         }
     }
     let id = db.add_comic(series_id, &info, &path, &item.format, chapter).map_err(|e| format!("Cannot add {path}: {e}"))?;
-    if let Some((metron_series, metron_issue)) = dl.and_then(|d| d.metron) {
+    // A pack range holds many issues: link only the series; the matcher pairs each file with its issue.
+    if let Some((_, metron_issue)) = dl.and_then(|d| d.metron).filter(|_| dl.is_some_and(|d| !d.issue.number.is_empty())) {
         db.link_comic(id, metron_issue);
-        if let Some(sid) = series_id {
-            db.link_series(sid, metron_series);
-        }
+    }
+    if let (Some(run), Some(sid)) = (run, series_id) {
+        db.link_series(sid, run);
     }
     if let Some(jpg) = &item.cover_jpg {
         let _ = std::fs::write(app_dir().join("covers").join(format!("{id}.jpg")), jpg);

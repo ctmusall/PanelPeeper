@@ -1189,8 +1189,11 @@ fn card_menu(ui: &mut egui::Ui, c: &Comic, lists: &[(i64, String, i64)], actions
         actions.push(Action::AddToList(pick, c.id));
     }
     button(ui, "Edit details", Action::Edit(c.id), actions);
-    if let Some(local) = c.series_id {
-        button(ui, "Series", Action::OpenSeries(local), actions);
+    // Linked: its tracker page (every issue of that run); else the library's own series page.
+    match (c.series_metron_id, c.series_id) {
+        (Some(m), _) => button(ui, "Series", Action::SeriesInfo(m), actions),
+        (None, Some(local)) => button(ui, "Series", Action::OpenSeries(local), actions),
+        _ => {}
     }
     file_items(ui, c, actions);
     ui.separator();

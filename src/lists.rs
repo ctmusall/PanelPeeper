@@ -53,6 +53,7 @@ enum Act {
     ReadComic(i64),
     OpenSeries(i64),
     Download(MIssue),
+    AddFile(MIssue),
     Cancel(i64),
     Want(i64, bool),
 }
@@ -224,7 +225,8 @@ impl App {
                         {
                             match (next, &issue) {
                                 (Next::Read, _) => acts.extend(st.comic.map(Act::ReadComic)),
-                                (Next::Download | Next::Retry, Some(is)) => acts.push(Act::Download(is.clone())),
+                                (Next::Download | Next::Retry | Next::Find, Some(is)) => acts.push(Act::Download(is.clone())),
+                                (Next::AddFile, Some(is)) => acts.push(Act::AddFile(is.clone())),
                                 (Next::Cancel, Some(is)) => acts.push(Act::Cancel(is.id)),
                                 (Next::Want, Some(is)) => acts.push(Act::Want(is.id, want != Some(true))),
                                 _ => {}
@@ -285,6 +287,7 @@ impl App {
                 Act::ReadComic(id) => self.open_comic(&ctx, id),
                 Act::OpenSeries(id) => self.open_metron_series(&ctx, id),
                 Act::Download(is) => self.find_and_download(&ctx, is, false),
+                Act::AddFile(is) => self.add_file_for(&ctx, &is),
                 Act::Cancel(id) => self.cancel_issue(id),
                 Act::Want(id, on) => {
                     let mut m = self.db.mark("issue", id);

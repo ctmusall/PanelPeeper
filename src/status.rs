@@ -17,6 +17,12 @@ pub enum FileStatus {
     Downloading(f32),
     Failed(String),
     NotDownloaded,
+    /// A tracker issue not looked up on its download site yet.
+    Findable,
+    /// Found on the download site: where ("On GetComics · 87 MB", "In pack #16–26 · 484 MB").
+    Available(String),
+    /// Looked up and not there: why.
+    Unavailable(String),
     Upcoming,
 }
 
@@ -32,6 +38,7 @@ impl FileStatus {
     pub fn label(&self) -> String {
         match self {
             FileStatus::Downloading(f) => format!("Downloading {:.0}%", f * 100.0),
+            FileStatus::Available(at) => at.clone(),
             s => s.badge_text().to_string(),
         }
     }
@@ -43,7 +50,9 @@ impl FileStatus {
             FileStatus::Queued => "Queued",
             FileStatus::Downloading(_) => "Downloading",
             FileStatus::Failed(_) => "Failed",
-            FileStatus::NotDownloaded => "Not downloaded",
+            FileStatus::NotDownloaded | FileStatus::Findable => "Not downloaded",
+            FileStatus::Available(_) => "Available",
+            FileStatus::Unavailable(_) => "Not available",
             FileStatus::Upcoming => "Upcoming",
         }
     }
@@ -54,7 +63,8 @@ impl FileStatus {
             FileStatus::OnNetwork => theme::ON_NETWORK,
             FileStatus::Queued | FileStatus::Downloading(_) => theme::ACCENT,
             FileStatus::Failed(_) => theme::FAILED,
-            FileStatus::NotDownloaded | FileStatus::Upcoming => theme::WEAK,
+            FileStatus::Available(_) => theme::ACCENT,
+            FileStatus::NotDownloaded | FileStatus::Findable | FileStatus::Unavailable(_) | FileStatus::Upcoming => theme::WEAK,
         }
     }
 
@@ -72,13 +82,22 @@ impl FileStatus {
         matches!(self, FileStatus::OnDevice | FileStatus::OnNetwork)
     }
 
-    /// Released with no file and nothing moving: what "Download n not downloaded" gets (failed ones again).
+    /// Released with no file and nothing moving.
     pub fn wants_download(&self) -> bool {
-        matches!(self, FileStatus::NotDownloaded | FileStatus::Failed(_))
+        matches!(self, FileStatus::NotDownloaded | FileStatus::Findable | FileStatus::Available(_) | FileStatus::Unavailable(_) | FileStatus::Failed(_))
     }
 
+    /// Worth a search: never looked up, or the last try failed.
+    pub fn wants_find(&self) -> bool {
+        matches!(self, FileStatus::Findable | FileStatus::Failed(_))
+    }
+
+    /// A line under the row: why it failed or isn't on the download site.
     pub fn error(&self) -> Option<&str> {
-        if let FileStatus::Failed(e) = self { Some(e) } else { None }
+        match self {
+            FileStatus::Failed(e) | FileStatus::Unavailable(e) => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -265,7 +284,10 @@ impl App {
         let hit = self.matcher.issue(is);
         let dl = self.issue_dl(is.id);
         let upcoming = is.store_date.is_empty() || is.store_date > crate::metron::Date::today().to_string();
-        let file = file_status(hit.as_ref(), dl.as_ref().map(|d| &d.1), self.pulls.finding.contains(&is.id), upcoming);
+        let file = match file_status(hit.as_ref(), dl.as_ref().map(|d| &d.1), self.pulls.finding.contains(&is.id), upcoming) {
+            FileStatus::NotDownloaded => self.lookup_status(is),
+            f => f,
+        };
         Status::new(hit, file, Some(self.matcher.read(is)))
     }
 

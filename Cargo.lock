@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "PanelPeeper"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "android_logger",
  "cpal",

@@ -17,11 +17,23 @@ use std::time::Duration;
 /// What a tracker issue's state button asked for.
 fn issue_step(is: &MIssue, st: &Status, next: Next, wanted: bool, acts: &mut Vec<Act>) {
     match next {
-        Next::Download | Next::Retry => acts.push(Act::Download(is.clone())),
+        Next::Download | Next::Retry | Next::Find => acts.push(Act::Download(is.clone())),
+        Next::AddFile => acts.push(Act::ImportFile(is.clone())),
         Next::Cancel => acts.push(Act::Cancel(is.id)),
         Next::Read => acts.extend(st.comic.map(Act::Read)),
         Next::Want => acts.push(Act::Want(is.id, !wanted)),
     }
+}
+
+/// Where a found issue is: "On GetComics · 87 MB" or, for a file of a pack post, "In pack #16 – 26 · 484 MB".
+fn found_text(i: &Issue) -> String {
+    let at = if i.number.is_empty() {
+        let range = i.title.rsplit_once(" #").map(|(_, r)| r.split(" (").next().unwrap_or(r)).unwrap_or(&i.title);
+        format!("In pack #{range}")
+    } else {
+        "On GetComics".to_string()
+    };
+    if i.size.is_empty() { at } else { format!("{at} · {}", i.size) }
 }
 
 /// A tracker issue row's second line: read, wanted, release date.
@@ -104,6 +116,10 @@ pub struct PullsState {
     series_err: HashMap<i64, String>,
     /// Issues being looked up on GetComics before their download is queued.
     pub(crate) finding: HashSet<i64>,
+    /// What Find turned up per tracker issue this session: the post (or pack file) to download, or why not.
+    found: HashMap<i64, Result<SeriesInfo, String>>,
+    /// Per tracker series: its pack posts on GetComics (None while loading).
+    packs: HashMap<i64, Option<Result<Vec<SeriesInfo>, String>>>,
     /// Library series being linked to Metron: (local series id, its name).
     pub linking: Option<(i64, String)>,
     /// Browse series (by URL) being looked up on Metron/AniList to pull.
@@ -139,6 +155,8 @@ pub struct PullsState {
 /// Something a click asked for; applied after drawing so borrows stay simple.
 enum Act {
     OpenSeries(i64),
+    /// Download one file of a pack post (post, its file, tracker series).
+    Pack(Box<(SeriesInfo, Issue)>, i64),
     Pull(i64, bool),
     Auto(i64, bool),
     /// Mark an issue owned outside the library and/or read: (issue, owned, read), None leaves it.
@@ -158,6 +176,9 @@ enum Act {
     Rate(&'static str, i64, u8),
     Link(i64, i64),
     SelectIssue(Option<i64>),
+    /// Look these up (nothing downloads).
+    FindMany(Vec<MIssue>),
+    /// Download these, each already found.
     DownloadMany(Vec<MIssue>),
     /// Stop an issue's search or download.
     Cancel(i64),
@@ -207,18 +228,18 @@ pub struct Choosing {
 /// Search Metron (or AniList) for a Browse series. Certain only when a series has the same (folded) name; else
 /// the candidates from the name search and, for "Series - Subtitle" names, a search for the subtitle (Metron's
 /// search misses "Series: Subtitle" for "Series - Subtitle").
-fn match_series(token: &str, name: &str, year: Option<i64>, manga: bool) -> Result<SeriesMatch, String> {
+fn match_series(token: &str, name: &str, year: Option<i64>, number: Option<f64>, manga: bool) -> Result<SeriesMatch, String> {
     let mut found = if manga { anilist::search_series(name)? } else { metron::search_series(token, name)? };
-    if let Some(s) = pick_series(&found, name, year, false) {
+    if let Some(s) = pick_series(&found, name, year, number, false) {
         return Ok(SeriesMatch::Sure(s));
     }
     let mut guess = None;
     if !manga && let Some(sub) = subtitle(name) {
         let more = metron::search_series(token, sub)?;
-        if let Some(s) = pick_series(&more, name, year, false) {
+        if let Some(s) = pick_series(&more, name, year, number, false) {
             return Ok(SeriesMatch::Sure(s));
         }
-        guess = pick_by_subtitle(&more, name, sub, year).map(|s| s.id);
+        guess = pick_by_subtitle(&more, name, sub, year, number).map(|s| s.id);
         for m in more {
             if !found.iter().any(|f| f.0.id == m.0.id) {
                 found.push(m);
@@ -234,14 +255,17 @@ fn match_series(token: &str, name: &str, year: Option<i64>, manga: bool) -> Resu
 
 /// The tracker series a Browse series is: same name (folded), and for comics the run that started
 /// closest before the post's year (or the newest run). Manga fall back to AniList's best match.
-fn pick_series(results: &[(MSeries, String)], name: &str, year: Option<i64>, manga: bool) -> Option<MSeries> {
+fn pick_series(results: &[(MSeries, String)], name: &str, year: Option<i64>, number: Option<f64>, manga: bool) -> Option<MSeries> {
     let want = crate::sources::norm_series(name);
     let same: Vec<&MSeries> = results.iter().map(|r| &r.0).filter(|s| crate::sources::norm_series(&s.name) == want).collect();
-    pick_run(&same, year).or_else(|| if manga { results.first().map(|r| r.0.clone()) } else { None })
+    pick_run(&same, year, number).or_else(|| if manga { results.first().map(|r| r.0.clone()) } else { None })
 }
 
-/// The run that started closest before `year`, or the newest run.
-fn pick_run(same: &[&MSeries], year: Option<i64>) -> Option<MSeries> {
+/// The run that started closest before `year`, or the newest run. A run too short for the issue number is
+/// another run: "TMNT #150 (2024)" is the 2011 run's last issue, not the 2024 run's.
+fn pick_run(same: &[&MSeries], year: Option<i64>, number: Option<f64>) -> Option<MSeries> {
+    let long: Vec<&MSeries> = same.iter().copied().filter(|s| !number.is_some_and(|n| s.issue_count > 0 && n > s.issue_count as f64)).collect();
+    let same = if long.is_empty() { same } else { &long };
     let best = match year {
         Some(y) => same.iter().filter(|s| s.year_began <= y).max_by_key(|s| s.year_began).or(same.first()),
         None => same.iter().max_by_key(|s| s.year_began),
@@ -258,7 +282,7 @@ fn subtitle(name: &str) -> Option<&str> {
 /// From a search for the subtitle: the series with the full name if it is there, else one whose (folded) name
 /// ends with the subtitle and contains every word before it, else any that ends with the subtitle.
 /// "TMNT - Saturday Morning Adventures" must not land on "Dungeons & Dragons: Saturday Morning Adventures".
-fn pick_by_subtitle(results: &[(MSeries, String)], name: &str, sub: &str, year: Option<i64>) -> Option<MSeries> {
+fn pick_by_subtitle(results: &[(MSeries, String)], name: &str, sub: &str, year: Option<i64>, number: Option<f64>) -> Option<MSeries> {
     let norm = crate::sources::norm_series;
     let (full, want) = (norm(name), norm(sub));
     let prefix: Vec<String> = norm(&name[..name.len() - sub.len()]).split(' ').filter(|w| !w.is_empty()).map(String::from).collect();
@@ -266,7 +290,7 @@ fn pick_by_subtitle(results: &[(MSeries, String)], name: &str, sub: &str, year: 
     let exact: Vec<&MSeries> = ends.iter().copied().filter(|s| norm(&s.name) == full).collect();
     let with_prefix: Vec<&MSeries> =
         ends.iter().copied().filter(|s| { let n = norm(&s.name); prefix.iter().all(|w| n.split(' ').any(|x| x == w)) }).collect();
-    [exact, with_prefix, ends].into_iter().find(|v| !v.is_empty()).and_then(|v| pick_run(&v, year))
+    [exact, with_prefix, ends].into_iter().find(|v| !v.is_empty()).and_then(|v| pick_run(&v, year, number))
 }
 
 /// 1-5 clickable stars; clicking the current rating clears it.
@@ -399,10 +423,113 @@ impl App {
         self.ensure_series(ctx, id, false);
     }
 
-    /// Look the issue up on GetComics and queue the download (linked to Metron) if found.
+    /// What a tracker issue's row offers when there is no file: found (where), not found (why), or Find.
+    pub(crate) fn lookup_status(&self, is: &MIssue) -> FileStatus {
+        if anilist::is_manga(is.id) {
+            // Weeb Central's chapter list is already known: no search needed.
+            return match self.db.manga_chapters(is.id).len() {
+                0 => FileStatus::Unavailable("Not on Weeb Central yet.".into()),
+                n => FileStatus::Available(format!("On Weeb Central · {n} chapter{}", if n == 1 { "" } else { "s" })),
+            };
+        }
+        match (self.found_post(is), self.pulls.found.get(&is.id)) {
+            (Some((_, issue)), _) => FileStatus::Available(found_text(issue)),
+            (None, Some(Err(e))) => FileStatus::Unavailable(e.clone()),
+            _ => FileStatus::Findable,
+        }
+    }
+
+    /// The post and file to download that Find turned up, or a listed pack file holding the issue.
+    fn found_post(&self, is: &MIssue) -> Option<(&SeriesInfo, &Issue)> {
+        if let Some(Ok(info)) = self.pulls.found.get(&is.id) {
+            return info.issues.first().map(|i| (info, i));
+        }
+        let n: f64 = is.number.parse().ok()?;
+        let near = |title: &str| is.year().is_none_or(|y| crate::sources::year_span(title).is_none_or(|(a, b)| (a as i32 - 1..=b as i32 + 1).contains(&y)));
+        let Some(Some(Ok(posts))) = self.pulls.packs.get(&is.series_id) else { return None };
+        posts.iter().find_map(|p| p.issues.iter().find(|i| crate::sources::in_range(&i.title, n) && near(&i.title)).map(|i| (p, i)))
+    }
+
+    /// Start loading a comic run's pack posts once per session.
+    fn ensure_packs(&mut self, ctx: &egui::Context, id: i64) {
+        if anilist::is_manga(id) || self.pulls.packs.contains_key(&id) {
+            return;
+        }
+        self.pulls.packs.insert(id, None);
+        let (name, began) = (self.db.series_info(id).map(|s| s.0.name).unwrap_or_default(), self.run_began(id));
+        self.spawn(ctx, move || Msg::Packs(id, crate::sources::packs(&name, began)));
+    }
+
+    /// Packs on GetComics holding not-downloaded issues of this run: older runs are often only posted that way.
+    fn packs_card(&mut self, ui: &mut egui::Ui, id: i64, missing: &[f64], acts: &mut Vec<Act>) {
+        if missing.is_empty() {
+            return;
+        }
+        let Some(state) = self.pulls.packs.get(&id) else { return };
+        let parts: Vec<(&SeriesInfo, &Issue, usize)> = match state {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Looking for packs on GetComics…");
+                });
+                return;
+            }
+            Some(Err(e)) => {
+                ui.colored_label(theme::FAILED, format!("GetComics search failed: {e}"));
+                return;
+            }
+            Some(Ok(posts)) => posts
+                .iter()
+                .flat_map(|p| p.issues.iter().map(move |i| (p, i)))
+                .map(|(p, i)| (p, i, missing.iter().filter(|n| crate::sources::in_range(&i.title, **n)).count()))
+                .filter(|(_, _, n)| *n > 0)
+                .collect(),
+        };
+        if parts.is_empty() {
+            return;
+        }
+        crate::sortbar::titled_card(ui, "In packs on GetComics", |ui| {
+            ui.weak("These issues have no post of their own. Each pack file holds a range of them.");
+            for (post, part, n) in parts {
+                ui.horizontal(|ui| {
+                    if ui.button("Download").on_hover_text(&post.title).clicked() {
+                        acts.push(Act::Pack(Box::new((post.clone(), part.clone())), id));
+                    }
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(&part.title).wrap());
+                        ui.weak(format!("{} · {n} not downloaded", part.size));
+                    });
+                });
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    /// Pick a file from disk for a tracker issue; it is imported and linked like a download (desktop only).
+    pub(crate) fn add_file_for(&mut self, ctx: &egui::Context, is: &MIssue) {
+        let (series, issue) = self.tracker_item(is);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.import_for_issue(ctx, series, issue, Some((is.series_id, is.id)));
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let _ = (ctx, series, issue);
+    }
+
+    /// The year a tracker run began, when its series record is cached.
+    fn run_began(&self, series_id: i64) -> Option<i32> {
+        self.db.series_info(series_id).map(|(s, _)| s.year_began as i32).filter(|y| *y > 0)
+    }
+
+    /// Download what Find turned up for the issue; else look it up (auto-download queues what it finds, a manual
+    /// Find only reports it: downloads depend on what the site has).
     pub(crate) fn find_and_download(&mut self, ctx: &egui::Context, is: MIssue, auto: bool) {
         if anilist::is_manga(is.id) {
             self.download_volume(&is, auto);
+            return;
+        }
+        if let Some((info, issue)) = self.found_post(&is).map(|(p, i)| (p.clone(), i.clone())) {
+            self.forget_dl(&format!("metron:{}", is.id));
+            self.queue_download_linked(&info, &issue, Some((is.series_id, is.id)));
+            self.status = format!("Downloading {}", issue.title);
             return;
         }
         if !self.pulls.finding.insert(is.id) {
@@ -411,14 +538,15 @@ impl App {
         if !auto {
             self.status = format!("Looking for {}…", is.label());
         }
+        let began = self.run_began(is.series_id);
         self.spawn(ctx, move || {
-            let res = crate::sources::find_issue(&is.series_name, is.year(), &is.number);
+            let res = crate::sources::find_issue(&is.series_name, is.year(), began, &is.number);
             Msg::Found(Box::new(is), auto, res)
         });
     }
 
-    /// Look up many issues on GetComics one at a time (polite to the site); each result
-    /// arrives as its own `Found` message and is queued for download.
+    /// Look up many issues on GetComics one at a time (polite to the site); each result arrives as its own
+    /// `Found` message (queued for download when `auto`).
     fn find_many(&mut self, ctx: &egui::Context, issues: Vec<MIssue>, auto: bool) {
         let (manga, issues): (Vec<MIssue>, Vec<MIssue>) = issues.into_iter().partition(|is| anilist::is_manga(is.id));
         for is in &manga {
@@ -431,10 +559,11 @@ impl App {
         if !auto {
             self.status = format!("Looking for {} issue(s)…", issues.len());
         }
+        let issues: Vec<(MIssue, Option<i32>)> = issues.into_iter().map(|is| { let b = self.run_began(is.series_id); (is, b) }).collect();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            for is in issues {
-                let res = crate::sources::find_issue(&is.series_name, is.year(), &is.number);
+            for (is, began) in issues {
+                let res = crate::sources::find_issue(&is.series_name, is.year(), began, &is.number);
                 if tx.send(Msg::Found(Box::new(is), auto, res)).is_err() {
                     return;
                 }
@@ -506,12 +635,35 @@ impl App {
                     self.pulls.search_results = Some(res);
                 }
             }
+            Msg::Packs(id, res) => {
+                self.pulls.packs.insert(id, Some(res));
+            }
             Msg::Found(is, auto, res) => {
                 // Not looked for any more: cancelled.
                 if !self.pulls.finding.remove(&is.id) {
                     return;
                 }
+                if !auto {
+                    // A Find: show what's there on the row; nothing downloads until asked.
+                    self.forget_dl(&format!("metron:{}", is.id));
+                    let found = match res {
+                        Ok(Some(info)) if !info.issues.is_empty() => Ok(info),
+                        Ok(_) => Err("Not on GetComics.".to_string()),
+                        Err(e) => Err(format!("GetComics search failed: {e}")),
+                    };
+                    self.status = match &found {
+                        Ok(info) => format!("{}: {}", is.label(), info.issues.first().map(found_text).unwrap_or_default()),
+                        Err(e) => format!("{}: {e}", is.label()),
+                    };
+                    self.pulls.found.insert(is.id, found);
+                    return;
+                }
                 let error = match res {
+                    // Only inside a pack: say which, rather than fetch a whole range for one issue.
+                    Ok(Some(info)) if info.issues.first().is_some_and(|i| i.number.is_empty()) => {
+                        let part = &info.issues[0];
+                        format!("Only in the pack \"{}\" ({}) on GetComics: download it under Not downloaded.", part.title, part.size)
+                    }
                     Ok(Some(info)) if !info.issues.is_empty() => {
                         self.forget_dl(&format!("metron:{}", is.id));
                         let issue = info.issues[0].clone();
@@ -608,13 +760,7 @@ impl App {
                 }
                 Act::Download(is) => self.find_and_download(ctx, is, false),
                 Act::Cancel(id) => self.cancel_issue(id),
-                Act::ImportFile(is) => {
-                    let (series, issue) = self.tracker_item(&is);
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    self.import_for_issue(ctx, series, issue, Some((is.series_id, is.id)));
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    let _ = (series, issue);
-                }
+                Act::ImportFile(is) => self.add_file_for(ctx, &is),
                 Act::Read(comic) => self.open_comic(ctx, comic),
                 Act::AddToList(pick, issue) => self.add_to_list(pick, "issue", issue),
                 Act::Week(delta) => {
@@ -633,7 +779,19 @@ impl App {
                     self.db.set_mark(kind, r, &m);
                 }
                 Act::SelectIssue(id) => self.pulls.selected_issue = id,
-                Act::DownloadMany(list) => self.find_many(ctx, list, false),
+                Act::FindMany(list) => self.find_many(ctx, list, false),
+                Act::DownloadMany(list) => {
+                    for is in list {
+                        self.find_and_download(ctx, is, false);
+                    }
+                }
+                Act::Pack(pack, series_id) => {
+                    let (post, part) = *pack;
+                    // The download's library series joins this run through the post's link.
+                    self.db.set_source_link(&post.url, series_id);
+                    self.queue_download_linked(&post, &part, None);
+                    self.status = format!("Downloading {}", part.title);
+                }
                 Act::Chapters(id, chapters) => self.download_chapters(id, chapters),
                 Act::Link(local, metron) => {
                     self.db.link_series(local, metron);
@@ -941,7 +1099,7 @@ impl App {
     fn issue_card(&mut self, ui: &mut egui::Ui, is: &MIssue, pulled: bool, wanted: bool, lists: &[(i64, String, i64)], acts: &mut Vec<Act>) {
         let st = self.tracker_status(is);
         let status = match st.file.badge() {
-            None if wanted && st.file == FileStatus::NotDownloaded => Some(("Wanted", theme::PULLED)),
+            None if wanted && matches!(st.file, FileStatus::NotDownloaded | FileStatus::Findable) => Some(("Wanted", theme::PULLED)),
             b => b,
         };
         let (size, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
@@ -1146,6 +1304,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut acts = Vec::new();
         self.ensure_series(&ctx, id, false);
+        self.ensure_packs(&ctx, id);
         let info = self.db.series_info(id).map(|s| s.0);
         let issues = self.db.series_issues(id);
         let pulled = self.db.pulls().into_iter().find(|p| p.0 == id);
@@ -1180,7 +1339,9 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let released: Vec<&MIssue> = issues.iter().filter(|i| !i.store_date.is_empty() && i.store_date <= today).collect();
                 let on_device = released.iter().filter(|i| statuses[&i.id].file.has_file()).count();
-                let missing: Vec<MIssue> = released.iter().filter(|i| statuses[&i.id].file.wants_download()).map(|i| (*i).clone()).collect();
+                let pick = |f: fn(&FileStatus) -> bool| released.iter().filter(|i| f(&statuses[&i.id].file)).map(|i| (*i).clone()).collect::<Vec<MIssue>>();
+                let to_find = pick(FileStatus::wants_find);
+                let available = pick(|f| matches!(f, FileStatus::Available(_)));
                 let rect = crate::sortbar::info_head(ui, vec2(220.0, 330.0), |ui| {
                     if let Some(s) = &info {
                         let years = match (s.year_began, s.year_end) {
@@ -1204,16 +1365,20 @@ impl App {
                             ui.label("Auto-download");
                         }
                     });
-                    if !missing.is_empty()
-                        && widgets::primary(ui, &format!("Download {} not downloaded", missing.len()))
-                            .on_hover_text(if manga {
-                                "Queues every volume whose chapters are on weebcentral (one at a time)"
-                            } else {
-                                "Searches GetComics for each one and queues what it finds (one at a time)"
-                            })
+                    // Downloads depend on what the site has: look first, then download what was found.
+                    if !to_find.is_empty()
+                        && widgets::primary(ui, &format!("Find {} on GetComics", to_find.len()))
+                            .on_hover_text("Looks each one up (one at a time) and shows what's there; nothing downloads yet")
                             .clicked()
                     {
-                        acts.push(Act::DownloadMany(missing));
+                        acts.push(Act::FindMany(to_find));
+                    }
+                    if !available.is_empty()
+                        && widgets::primary(ui, &format!("Download {} available", available.len()))
+                            .on_hover_text(if manga { "Every volume whose chapters are on Weeb Central" } else { "Every issue found on GetComics (pack files once each)" })
+                            .clicked()
+                    {
+                        acts.push(Act::DownloadMany(available));
                     }
                     if let Some(loose) = self.pulls.manga_loose.get(&id).filter(|l| !l.is_empty()).cloned() {
                         let (first, last) = (&loose[0].0, &loose[loose.len() - 1].0);
@@ -1295,6 +1460,8 @@ impl App {
                 crate::sortbar::dir_toggle(ui, &mut self.pulls.issues_newest_first, "Newest first", "Oldest first");
             });
             let status = self.pulls.issue_status;
+            let pack_missing: Vec<f64> =
+                if status == StatusFilter::NotDownloaded && !manga { issues.iter().filter(|is| shows(status, is)).filter_map(|is| is.number.parse().ok()).collect() } else { vec![] };
             let mut view: Vec<&MIssue> = issues.iter().filter(|is| shows(status, is)).collect();
             if self.pulls.issues_newest_first {
                 view.reverse();
@@ -1308,6 +1475,7 @@ impl App {
             let narrow = ui.available_width() < 900.0;
             let tiny = ui.available_width() < 500.0;
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                self.packs_card(ui, id, &pack_missing, &mut acts);
                 if view.is_empty() {
                     ui.label("No issues match.");
                 }
@@ -1685,8 +1853,9 @@ impl App {
         }
         let (url, title, name, year, token) =
             (url.to_string(), title.to_string(), crate::sources::series_name(title), crate::sources::title_year(title), self.token());
+        let number = crate::sources::split_title(&title).1.parse().ok();
         self.spawn(ctx, move || {
-            let res = match_series(&token, &name, year, manga);
+            let res = match_series(&token, &name, year, number, manga);
             Msg::PullFound(url, title, then, res)
         });
     }
@@ -1707,17 +1876,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn found_issues_say_where_they_are() {
+        let issue = |title: &str, number: &str, size: &str| Issue { title: title.into(), number: number.into(), size: size.into(), ..Default::default() };
+        assert_eq!(found_text(&issue("Teenage Mutant Ninja Turtles #16 – 26 (2012-2013)", "", "484 MB")), "In pack #16 – 26 · 484 MB");
+        assert_eq!(found_text(&issue("Batman #2 (2026)", "2", "87 MB")), "On GetComics · 87 MB");
+        assert_eq!(found_text(&issue("Batman #2 (2026)", "2", "")), "On GetComics");
+    }
+
+    #[test]
     fn browse_series_pick_the_right_run() {
         let s = |id, name: &str, year| (MSeries { id, name: name.into(), year_began: year, ..Default::default() }, String::new());
         let all = vec![s(1, "Batman", 1940), s(2, "Batman", 2016), s(3, "Batman", 2025), s(4, "Batman Beyond", 2016)];
-        assert_eq!(pick_series(&all, "Batman", Some(2024), false).map(|s| s.id), Some(2), "run that started before the post's year");
-        assert_eq!(pick_series(&all, "Batman", None, false).map(|s| s.id), Some(3), "newest run without a year");
-        assert_eq!(pick_series(&all, "Robin", None, false), None, "comics need a name match");
+        assert_eq!(pick_series(&all, "Batman", Some(2024), None, false).map(|s| s.id), Some(2), "run that started before the post's year");
+        assert_eq!(pick_series(&all, "Batman", None, None, false).map(|s| s.id), Some(3), "newest run without a year");
+        assert_eq!(pick_series(&all, "Robin", None, None, false), None, "comics need a name match");
+        let tmnt = |id, year, issue_count| (MSeries { id, name: "Teenage Mutant Ninja Turtles".into(), year_began: year, issue_count, ..Default::default() }, String::new());
+        let runs = vec![tmnt(5785, 2011, 155), tmnt(7881, 2024, 24)];
+        assert_eq!(pick_series(&runs, "Teenage Mutant Ninja Turtles", Some(2024), Some(150.0), false).map(|s| s.id), Some(5785), "#150 is past the 2024 run");
+        assert_eq!(pick_series(&runs, "Teenage Mutant Ninja Turtles", Some(2024), Some(2.0), false).map(|s| s.id), Some(7881));
         let name = "Tales of the Teenage Mutant Ninja Turtles - Coastal Chaos";
         assert_eq!(subtitle(name), Some("Coastal Chaos"));
         assert_eq!(subtitle("Batman"), None);
         let found = vec![s(5, "TMNT: Coastal Chaos", 2026), s(6, "Coastal Chaos Annual Special", 2026), s(7, "Chaos", 2026)];
-        assert_eq!(pick_by_subtitle(&found, name, "Coastal Chaos", Some(2026)).map(|s| s.id), Some(5));
+        assert_eq!(pick_by_subtitle(&found, name, "Coastal Chaos", Some(2026), None).map(|s| s.id), Some(5));
         // What Metron returns for "Saturday Morning Adventures": the newest run before 2026 is the wrong one.
         let sma = vec![
             s(15036, "Dungeons & Dragons: Saturday Morning Adventures", 2023),
@@ -1727,8 +1908,8 @@ mod tests {
             s(7817, "Teenage Mutant Ninja Turtles / Usagi Yojimbo: Saturday Morning Adventures", 2024),
         ];
         let name = "Teenage Mutant Ninja Turtles \u{2013} Saturday Morning Adventures";
-        assert_eq!(pick_by_subtitle(&sma, name, subtitle(name).unwrap(), Some(2026)).map(|s| s.id), Some(5811));
-        assert_eq!(pick_series(&[s(-9, "Sousou no Frieren", 2020)], "Frieren - Beyond Journey's End", None, true).map(|s| s.id), Some(-9), "manga fall back to the best match");
+        assert_eq!(pick_by_subtitle(&sma, name, subtitle(name).unwrap(), Some(2026), None).map(|s| s.id), Some(5811));
+        assert_eq!(pick_series(&[s(-9, "Sousou no Frieren", 2020)], "Frieren - Beyond Journey's End", None, None, true).map(|s| s.id), Some(-9), "manga fall back to the best match");
     }
 
     #[test]

@@ -148,6 +148,10 @@ pub enum Next {
     Read,
     /// Toggle the want mark (upcoming issues, rows only).
     Want,
+    /// Look a tracker issue up on its download site; nothing is downloaded until it's found.
+    Find,
+    /// Not on the download site: pick a file for it.
+    AddFile,
 }
 
 impl Next {
@@ -158,6 +162,8 @@ impl Next {
             Next::Retry => "Retry",
             Next::Read => "Read",
             Next::Want => "Want",
+            Next::Find => "Find",
+            Next::AddFile => "Add file…",
         }
     }
 }
@@ -168,7 +174,11 @@ pub fn next_step(s: &FileStatus) -> Option<Next> {
         FileStatus::OnDevice | FileStatus::OnNetwork => Some(Next::Read),
         FileStatus::Queued | FileStatus::Downloading(_) => Some(Next::Cancel),
         FileStatus::Failed(_) => Some(Next::Retry),
-        FileStatus::NotDownloaded => Some(Next::Download),
+        FileStatus::NotDownloaded | FileStatus::Available(_) => Some(Next::Download),
+        FileStatus::Findable => Some(Next::Find),
+        // Phones have no file picker: look again instead.
+        FileStatus::Unavailable(_) if cfg!(any(target_os = "android", target_os = "ios")) => Some(Next::Find),
+        FileStatus::Unavailable(_) => Some(Next::AddFile),
         FileStatus::Upcoming => None,
     }
 }
@@ -181,6 +191,8 @@ enum Icon {
     Cancel(f32),
     Retry,
     Star,
+    Find,
+    Plus,
 }
 
 fn icon(s: &FileStatus, next: Next) -> Icon {
@@ -191,6 +203,8 @@ fn icon(s: &FileStatus, next: Next) -> Icon {
         (Next::Retry, _) => Icon::Retry,
         (Next::Read, _) => Icon::Play,
         (Next::Want, _) => Icon::Star,
+        (Next::Find, _) => Icon::Find,
+        (Next::AddFile, _) => Icon::Plus,
     }
 }
 
@@ -229,6 +243,14 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, r: f32, icon: Icon, color: Color
             p.add(egui::Shape::line(vec![tip + vec2(-r * 0.5, -r * 0.45), tip, tip + vec2(-r * 0.45, r * 0.5)], s));
         }
         Icon::Star => paint_star(p, c, r, color),
+        Icon::Find => {
+            p.circle_stroke(c + vec2(-r * 0.2, -r * 0.2), r * 0.6, s);
+            p.line_segment([c + vec2(r * 0.25, r * 0.25), c + vec2(r * 0.9, r * 0.9)], s);
+        }
+        Icon::Plus => {
+            p.line_segment([c + vec2(0.0, -r * 0.8), c + vec2(0.0, r * 0.8)], s);
+            p.line_segment([c + vec2(-r * 0.8, 0.0), c + vec2(r * 0.8, 0.0)], s);
+        }
     }
 }
 
@@ -264,7 +286,7 @@ pub fn state_pill(ui: &mut egui::Ui, s: &FileStatus, read: ReadStatus, want: Opt
     };
     // Quiet fills: a long list of rows each with a filled blue button drowned out the page's one primary button.
     let (fill, ink) = match next {
-        Next::Download => (theme::RAISED, theme::ACCENT),
+        Next::Download | Next::Find => (theme::RAISED, theme::ACCENT),
         Next::Retry => (theme::RAISED, theme::FAILED),
         Next::Want if want == Some(true) => (theme::PULLED, theme::INK_DARK),
         _ => (theme::RAISED, theme::TEXT),

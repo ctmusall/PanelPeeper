@@ -2,7 +2,6 @@
 
 mod ambient;
 mod curl;
-mod panels;
 mod sound;
 pub use ambient::Ambience;
 
@@ -38,13 +37,11 @@ pub struct ReaderSettings {
     pub ambience: Ambience,
     /// Ambient sound for the light's scene.
     pub sound: bool,
-    /// Panel by panel: one page, zoomed to each panel in turn.
-    pub panels: bool,
 }
 
 impl ReaderSettings {
     pub fn encode(&self) -> String {
-        format!("{:?},{},{:?},{},{:?},{},{}", self.mode, self.rtl, self.anim, self.shadow, self.ambience, self.sound, self.panels)
+        format!("{:?},{},{:?},{},{:?},{}", self.mode, self.rtl, self.anim, self.shadow, self.ambience, self.sound)
     }
     pub fn decode(s: &str) -> ReaderSettings {
         let mut it = s.split(',');
@@ -67,8 +64,7 @@ impl ReaderSettings {
             _ => Ambience::Off,
         };
         let sound = it.next() == Some("true");
-        let panels = it.next() == Some("true");
-        ReaderSettings { mode, rtl, anim, shadow, ambience, sound, panels }
+        ReaderSettings { mode, rtl, anim, shadow, ambience, sound }
     }
 }
 
@@ -123,7 +119,6 @@ pub fn options_ui(ui: &mut egui::Ui, s: &mut ReaderSettings, fit_width: Option<&
         ui.label("Direction");
         seg(ui, &mut s.rtl, &[(false, "Left to right", ""), (true, "Right to left", "")]);
         ui.end_row();
-        switch_row(ui, "Panel by panel", &mut s.panels, "Zoom to each panel in turn; pages without clear gutters show whole");
         if let Some(fit) = fit_width {
             ui.label("Zoom");
             seg(ui, fit, &[(false, "Fit page", ""), (true, "Fit width", "")]);
@@ -152,13 +147,7 @@ pub fn options_ui(ui: &mut egui::Ui, s: &mut ReaderSettings, fit_width: Option<&
 /// so scrubbing across the book doesn't queue up stale work.
 struct Loader {
     req: Sender<(usize, u32)>,
-    res: Receiver<(usize, u32, Result<Decoded, String>)>,
-}
-
-/// A decoded page and its panels (left-to-right order, right-to-left order).
-struct Decoded {
-    image: ColorImage,
-    panels: [Vec<Rect>; 2],
+    res: Receiver<(usize, u32, Result<ColorImage, String>)>,
 }
 
 impl Loader {
@@ -182,11 +171,7 @@ impl Loader {
                 queue.extend(req_rx.try_iter());
                 while let Some((i, h)) = queue.pop() {
                     queue.extend(req_rx.try_iter());
-                    let img = book.page(i, h).map(|img| Decoded {
-                        // The cover is one picture: its logo and credits boxes aren't panels.
-                        panels: if i == 0 { Default::default() } else { panels::detect(&img) },
-                        image: ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()),
-                    });
+                    let img = book.page(i, h).map(|img| ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()));
                     if res_tx.send((i, h, img)).is_err() {
                         return;
                     }
@@ -258,18 +243,6 @@ pub struct Reader {
     pinch: bool,
     wheel_acc: f32,
     events: Vec<ReaderEvent>,
-    /// Panels of each decoded page (see `Decoded`).
-    panels: HashMap<usize, [Vec<Rect>; 2]>,
-    /// Current step on the page (see `page_panels`); `LAST_PANEL` means the last panel.
-    panel: usize,
-    /// Size of the reader's area last frame: panels much wider or taller than it are shown in steps.
-    view: Vec2,
-    /// Panel view animating from this part of the page (fractions) since this time.
-    panel_from: Option<(f64, Rect)>,
-    /// Zoom and pan panel view set last frame; anything else changing them (pinch, wheel, double-tap) means free zoom
-    /// (`panel_free`) until the next panel step.
-    panel_set: Option<(f32, Vec2)>,
-    panel_free: bool,
     /// Zoom is fit to width (kept across pages); otherwise fit to the page.
     fit_w: bool,
     /// The options sheet is open.
@@ -286,10 +259,6 @@ pub struct Reader {
 const TURN_SECS: f32 = 0.45;
 const SLIDE_SECS: f32 = 0.25;
 const DEFAULT_ASPECT: f32 = 0.66;
-const PANEL_SECS: f32 = 0.3;
-const WHOLE_PAGE: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
-/// `panel` coming back onto a page: its last panel, whenever its panels are known.
-const LAST_PANEL: usize = usize::MAX;
 
 /// Gutter shadow widths (left, right of the spine) at `page` of `pages`: the side holding more of
 /// the book gets the wider shadow. Read pages lie on the left, or on the right reading right-to-left.
@@ -332,12 +301,6 @@ impl Reader {
             pinch: false,
             wheel_acc: 0.0,
             events: Vec::new(),
-            panels: HashMap::new(),
-            panel: 0,
-            panel_from: None,
-            panel_set: None,
-            panel_free: false,
-            view: Vec2::ZERO,
             fit_w: false,
             sheet: false,
             end: false,
@@ -358,9 +321,6 @@ impl Reader {
     /// (first page, page count) of the spread containing `p`, in reading order.
     fn spread_at(&self, p: usize) -> (usize, usize) {
         let p = p.min(self.pages.saturating_sub(1));
-        if self.settings.panels {
-            return (p, 1);
-        }
         let start = match self.settings.mode {
             Mode::Single => return (p, 1),
             Mode::Dual => p - p % 2,
@@ -387,7 +347,6 @@ impl Reader {
             self.end = false;
             self.zoom = 1.0;
             self.pan = Vec2::ZERO;
-            (self.panel, self.panel_set, self.panel_free, self.panel_from) = (0, None, false, None);
             let (s, n) = self.spread_at(p);
             self.events.push(ReaderEvent::Progress { page: s + n - 1, finished: s + n >= self.pages });
         }
@@ -399,18 +358,11 @@ impl Reader {
         for (i, h, img) in self.loader.res.try_iter() {
             self.pending.remove(&i);
             match img {
-                Ok(d) => {
+                Ok(image) => {
                     // Replaces any lower-resolution texture in place, so there's no "Loading…" flash.
-                    let tex = ctx.load_texture(format!("page-{}-{i}", self.comic_id), d.image, TextureOptions::LINEAR);
+                    let tex = ctx.load_texture(format!("page-{}-{i}", self.comic_id), image, TextureOptions::LINEAR);
                     self.textures.insert(i, tex);
                     self.decoded_at.insert(i, h);
-                    // The page on screen was shown whole while its panels were unknown: glide to the current one.
-                    let first_known = !self.panels.contains_key(&i) && !d.panels[0].is_empty();
-                    if first_known && i == self.page && self.settings.panels && !self.panel_free {
-                        self.panel_from = Some((ctx.input(|inp| inp.time), WHOLE_PAGE));
-                    }
-                    // A sharper decode finds the same panels; keeping the first keeps `panel` on the one shown.
-                    self.panels.entry(i).or_insert(d.panels);
                 }
                 Err(e) => {
                     self.failed.insert(i, e);
@@ -423,7 +375,6 @@ impl Reader {
         let hi = (s + n + 4).min(self.pages);
         self.textures.retain(|&i, _| i + 6 >= s && i < s + n + 6);
         self.decoded_at.retain(|i, _| self.textures.contains_key(i));
-        self.panels.retain(|i, _| self.textures.contains_key(i));
         let mut wanted: Vec<usize> = (lo..hi).collect();
         wanted.sort_by_key(|&i| std::cmp::Reverse(if i < s { s - i } else { i.saturating_sub(s + n - 1) }));
         for i in wanted {
@@ -508,8 +459,7 @@ impl Reader {
     /// Whether the curl can run between the current spread and its neighbour (both full spreads,
     /// or single mode). Otherwise turns fall back to the slide.
     fn curl_ok(&self, fold_left: bool) -> bool {
-        // Panel view steps panels on a swipe; a curl would turn the whole page past them.
-        if self.settings.anim != Anim::Curl || self.zoom > 1.01 || self.settings.panels {
+        if self.settings.anim != Anim::Curl || self.zoom > 1.01 {
             return false;
         }
         let Some(other) = self.spread_toward(fold_left) else { return false };
@@ -539,10 +489,6 @@ impl Reader {
         }
         if !forward {
             self.end = false;
-        }
-        if self.settings.panels {
-            self.step_panel(forward, now);
-            return;
         }
         let Some(target) = (if forward { self.next_start() } else { self.prev_start() }) else {
             self.end |= forward;
@@ -609,111 +555,6 @@ impl Reader {
         }
     }
 
-    // ---- panel by panel ------------------------------------------------------------------
-
-    /// Panels of the current page in reading order (those far wider or taller than the view in steps), then the whole
-    /// page once more before the page turns; just the whole page when none were found (or not decoded yet).
-    fn page_panels(&self) -> Vec<Rect> {
-        let found = self.panels.get(&self.page).map(|p| p[self.settings.rtl as usize].clone()).unwrap_or_default();
-        let aspect = self.aspect(self.page);
-        let mut list: Vec<Rect> = found.into_iter().flat_map(|r| panel_steps(r, aspect, self.view, self.settings.rtl)).collect();
-        list.push(WHOLE_PAGE);
-        list
-    }
-
-    /// Where `panel` points in a page's list of `len` (its panels, then the whole page).
-    fn panel_at(&self, len: usize) -> usize {
-        if self.panel == LAST_PANEL { len.saturating_sub(2) } else { self.panel.min(len - 1) }
-    }
-
-    /// The part of the page panel view shows now, mid-animation included.
-    fn panel_shown(&self, now: f64) -> Rect {
-        let list = self.page_panels();
-        let to = list[self.panel_at(list.len())];
-        match self.panel_from {
-            Some((t0, from)) => {
-                let t = curl::ease(((now - t0) as f32 / PANEL_SECS).min(1.0));
-                Rect::from_min_max(from.min + (to.min - from.min) * t, from.max + (to.max - from.max) * t)
-            }
-            None => to,
-        }
-    }
-
-    /// Next/previous panel, crossing onto the next/previous page at the ends (onto its last panel going back).
-    fn step_panel(&mut self, forward: bool, now: f64) {
-        // Not past a page whose panels aren't known yet: a quick tap while it loads would skip it.
-        if forward && !self.panels.contains_key(&self.page) && !self.failed.contains_key(&self.page) {
-            return;
-        }
-        let shown = if self.panel_free { WHOLE_PAGE } else { self.panel_shown(now) };
-        let last = self.page_panels().len() - 1;
-        let i = self.panel_at(last + 1);
-        if forward && i < last {
-            self.panel = i + 1;
-        } else if !forward && i > 0 {
-            self.panel = i - 1;
-        } else {
-            let Some(p) = (if forward { self.next_start() } else { self.prev_start() }) else {
-                self.end |= forward;
-                return;
-            };
-            self.set_page(p);
-            // Straight onto the new page's first (or last) panel: zooming out to the whole page first reads as a jump.
-            self.panel = if forward { 0 } else { LAST_PANEL };
-            return;
-        }
-        (self.panel_free, self.panel_set, self.panel_from) = (false, None, Some((now, shown)));
-    }
-
-    /// Zoom and pan so the current panel fills the view (a small margin round it), unless the reader zoomed freely.
-    fn apply_panel(&mut self, avail: Rect, now: f64, ctx: &egui::Context) {
-        if !self.settings.panels || self.panel_free {
-            return;
-        }
-        if self.panel_set.is_some_and(|(z, p)| (z - self.zoom).abs() > 1e-4 || (p - self.pan).length() > 0.01) {
-            self.panel_free = true;
-            return;
-        }
-        let r = self.panel_shown(now).expand(0.01);
-        let aspect = self.aspect(self.page);
-        let h = avail.height().min(avail.width() / aspect);
-        let base = vec2(h * aspect, h);
-        // At most 3x: a tiny panel blown up to fill the screen loses its place on the page and reads as a jump.
-        self.zoom = (avail.width() / (r.width() * base.x)).min(avail.height() / (r.height() * base.y)).clamp(1.0, 3.0);
-        self.pan = (r.center().to_vec2() - vec2(0.5, 0.5)) * base * self.zoom;
-        self.panel_set = Some((self.zoom, self.pan));
-        if self.panel_from.is_some_and(|(t0, _)| (now - t0) as f32 >= PANEL_SECS) {
-            self.panel_from = None;
-        } else if self.panel_from.is_some() {
-            ctx.request_repaint();
-        }
-    }
-
-    /// Dims the art round the current panel, so the eye stays on it (neighbours still show where it sits on the page).
-    fn dim_round_panel(&self, painter: &egui::Painter, avail: Rect, now: f64) {
-        if !self.settings.panels || self.panel_free {
-            return;
-        }
-        let r = self.panel_shown(now).expand(0.01);
-        let Some(&(_, page)) = self.layout(avail, self.page).first() else { return };
-        if r.contains_rect(WHOLE_PAGE) {
-            return;
-        }
-        let at = |p: Pos2| page.min + p.to_vec2() * page.size();
-        let lit = Rect::from_min_max(at(r.min), at(r.max)).intersect(avail);
-        let dim = Color32::from_black_alpha(170);
-        for band in [
-            Rect::from_min_max(avail.min, pos2(avail.max.x, lit.min.y)),
-            Rect::from_min_max(pos2(avail.min.x, lit.max.y), avail.max),
-            Rect::from_min_max(pos2(avail.min.x, lit.min.y), pos2(lit.min.x, lit.max.y)),
-            Rect::from_min_max(pos2(lit.max.x, lit.min.y), pos2(avail.max.x, lit.max.y)),
-        ] {
-            if band.is_positive() {
-                painter.rect_filled(band, 0.0, dim);
-            }
-        }
-    }
-
     // ---- zoom ----------------------------------------------------------------------------
 
     fn zoom_at(&mut self, avail: Rect, at: Pos2, new_zoom: f32) {
@@ -766,15 +607,13 @@ impl Reader {
         self.step_animations(now, &ctx);
 
         let avail = ui.max_rect();
-        self.view = avail.size();
         let painter = ui.painter_at(avail);
         painter.rect_filled(avail, 0.0, Color32::from_gray(12));
 
         let resp = ui.interact(avail, ui.scope_id().with("reader"), Sense::click_and_drag());
         self.handle_input(&ctx, &resp, avail, now);
-        self.apply_panel(avail, now, &ctx);
         // Fit width holds across pages and option changes, which reset the zoom; pinching in from it doesn't.
-        if self.fit_w && self.zoom <= 1.0 && !self.settings.panels && self.turn.is_none() && self.slide.is_none() {
+        if self.fit_w && self.zoom <= 1.0 && self.turn.is_none() && self.slide.is_none() {
             self.fit_width(avail);
         }
 
@@ -796,7 +635,6 @@ impl Reader {
             for (i, r) in self.layout(avail, self.page) {
                 self.paint_page(&painter, i, r);
             }
-            self.dim_round_panel(&painter, avail, now);
             if n == 2 && self.settings.shadow {
                 // Gutter shading between facing pages. The side holding more pages curves deeper into
                 // the spine, so its shadow is wider: unread side at the start, read side near the end.
@@ -854,7 +692,6 @@ impl Reader {
             self.turn = None;
             self.slide = None;
             (self.zoom, self.pan) = (1.0, Vec2::ZERO);
-            (self.panel, self.panel_set, self.panel_free, self.panel_from) = (0, None, false, None);
             self.page = self.spread_at(self.page).0;
             self.events.push(ReaderEvent::SettingsChanged(self.settings));
         }
@@ -974,8 +811,7 @@ impl Reader {
         if multi.is_none() && !ctx.input(|i| i.pointer.any_down()) {
             self.pinch = false;
         }
-        // Panel view's own zoom doesn't count: taps and swipes still step.
-        let zoomed = self.zoom > 1.01 && (!self.settings.panels || self.panel_free);
+        let zoomed = self.zoom > 1.01;
         let busy = self.turn.as_ref().is_some_and(|t| t.anim.is_some())
             || self.slide.is_some();
 
@@ -1131,9 +967,6 @@ impl Reader {
                             if crate::sortbar::icon_button(ui, "⚙").on_hover_text("Reader options").clicked() {
                                 self.sheet = true;
                             }
-                            if panels_button(ui, self.settings.panels).clicked() {
-                                self.settings.panels = !self.settings.panels;
-                            }
                             ui.label(egui::RichText::new(self.page_label(narrow)).color(theme::WEAK));
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.add(egui::Label::new(egui::RichText::new(&self.title).strong().color(theme::TEXT)).truncate());
@@ -1143,6 +976,9 @@ impl Reader {
                 });
             });
         let [prev, next] = self.issues.clone();
+        // Right to left the book runs the other way: the next issue on the left, page 1 at the slider's right end.
+        let rtl = self.settings.rtl;
+        let (left, right) = if rtl { (next.map(|n| (n, "Next issue")), prev.map(|p| (p, "Previous issue"))) } else { (prev.map(|p| (p, "Previous issue")), next.map(|n| (n, "Next issue"))) };
         let bottom = egui::Area::new(egui::Id::unique("reader_bottom"))
             .pivot(egui::Align2::LEFT_BOTTOM)
             .fixed_pos(avail.left_bottom())
@@ -1151,21 +987,21 @@ impl Reader {
                 egui::Frame::new().fill(theme::SCRIM).inner_margin(8.0).show(ui, |ui| {
                     ui.set_width(avail.width() - 16.0);
                     ui.horizontal(|ui| {
-                        if let Some((id, label)) = prev
-                            && ui.button(format!("‹ {label}")).on_hover_text("Previous issue").clicked()
+                        if let Some(((id, label), hint)) = left
+                            && ui.button(format!("‹ {label}")).on_hover_text(hint).clicked()
                         {
                             self.events.push(ReaderEvent::Open(id));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some((id, label)) = next
-                                && ui.button(format!("{label} ›")).on_hover_text("Next issue").clicked()
+                            if let Some(((id, label), hint)) = right
+                                && ui.button(format!("{label} ›")).on_hover_text(hint).clicked()
                             {
                                 self.events.push(ReaderEvent::Open(id));
                             }
                             ui.label(egui::RichText::new(self.page_label(true)).color(theme::TEXT));
                             let mut p = self.page + 1;
                             ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(60.0);
-                            if ui.add(egui::Slider::new(&mut p, 1..=self.pages.max(1)).show_value(false)).changed() {
+                            if ui.add(egui::Slider::new(&mut p, if rtl { self.pages.max(1)..=1 } else { 1..=self.pages.max(1) }).show_value(false)).changed() {
                                 self.set_page(p - 1);
                             }
                         });
@@ -1203,56 +1039,6 @@ impl Reader {
     }
 }
 
-/// Panel by panel on or off: a page of three panels, lit while on.
-fn panels_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
-    use crate::theme;
-    let side = ui.spacing().interact_size.y.max(32.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        if on || resp.hovered() {
-            p.rect_filled(rect, theme::RADIUS, if on { theme::HI } else { theme::RAISED });
-        }
-        let s = egui::Stroke::new(1.5, if on { theme::ACCENT } else { theme::TEXT });
-        let r = Rect::from_center_size(rect.center(), vec2(14.0, 18.0));
-        p.rect_stroke(r, 2.0, s, egui::StrokeKind::Middle);
-        p.line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], s);
-        p.line_segment([pos2(r.center().x, r.top()), pos2(r.center().x, r.center().y)], s);
-    }
-    resp.on_hover_text(if on { "Panel by panel: on" } else { "Panel by panel: off" })
-}
-
-/// A panel (page fractions) as the views panel-by-panel steps through. Zoomed to fit the view, a panel much wider than
-/// it (or taller) barely grows: shown instead at up to twice that zoom, in steps along it in reading order.
-/// Also reads two side-by-side panels found as one a panel at a time.
-fn panel_steps(r: Rect, page_aspect: f32, view: Vec2, rtl: bool) -> Vec<Rect> {
-    if view.x <= 0.0 || view.y <= 0.0 || r.width() <= 0.0 || r.height() <= 0.0 {
-        return vec![r];
-    }
-    let h = view.y.min(view.x / page_aspect);
-    let size = vec2(r.width() * h * page_aspect, r.height() * h);
-    let fit = (view.x / size.x).min(view.y / size.y);
-    let wide = size.x / size.y > view.x / view.y;
-    let (long, short, view_long, view_short) = if wide { (size.x, size.y, view.x, view.y) } else { (size.y, size.x, view.y, view.x) };
-    let zoom = (view_short / short).min(3.0).min(fit * 2.0);
-    let n = (long * zoom / view_long - 0.1).ceil().max(1.0) as usize;
-    if n < 2 || zoom < fit * 1.5 {
-        return vec![r];
-    }
-    let len = view_long / zoom / long;
-    (0..n)
-        .map(|i| {
-            let t = i as f32 / (n - 1) as f32 * (1.0 - len);
-            let t = if wide && rtl { 1.0 - len - t } else { t };
-            if wide {
-                Rect::from_min_max(pos2(r.min.x + t * r.width(), r.min.y), pos2(r.min.x + (t + len) * r.width(), r.max.y))
-            } else {
-                Rect::from_min_max(pos2(r.min.x, r.min.y + t * r.height()), pos2(r.max.x, r.min.y + (t + len) * r.height()))
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1267,26 +1053,147 @@ mod tests {
     }
 
     #[test]
-    fn wide_panels_show_in_steps() {
-        let phone = vec2(400.0, 800.0);
-        let wide = Rect::from_min_max(pos2(0.05, 0.1), pos2(0.95, 0.3));
-        let steps = panel_steps(wide, 0.66, phone, false);
-        assert_eq!(steps.len(), 2, "{steps:?}");
-        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        assert!(near(steps[0].min.x, 0.05) && near(steps[1].max.x, 0.95) && steps[0].max.x >= steps[1].min.x - 1e-4, "left to right: {steps:?}");
-        let back = panel_steps(wide, 0.66, phone, true);
-        assert!(near(back[0].max.x, 0.95), "right to left: {back:?}");
-        assert_eq!(panel_steps(wide, 0.66, vec2(1600.0, 900.0), false), [wide], "fits a wide window");
-        let square = Rect::from_min_max(pos2(0.1, 0.1), pos2(0.5, 0.4));
-        assert_eq!(panel_steps(square, 0.66, phone, false), [square]);
+    fn settings_round_trip() {
+        let s = ReaderSettings { mode: Mode::DualCover, rtl: true, anim: Anim::Slide, shadow: false, ambience: Ambience::Woods, sound: true };
+        let d = ReaderSettings::decode(&s.encode());
+        assert_eq!((d.mode, d.rtl, d.anim, d.shadow, d.ambience, d.sound), (s.mode, s.rtl, s.anim, s.shadow, s.ambience, s.sound));
+        assert!(ReaderSettings::decode("Dual,true,Curl").shadow, "older saved settings keep the shadow");
     }
 
+    /// Drives a real reader with egui input events, frame by frame, on a 1200x800 window.
+    struct Harness {
+        ctx: egui::Context,
+        r: Reader,
+        t: f64,
+    }
+
+    impl Harness {
+        fn new(settings: ReaderSettings) -> Harness {
+            use std::io::Write;
+            let path = std::env::temp_dir().join(format!("comicreader_turns_{}.cbz", std::process::id()));
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let mut png = Vec::new();
+            image::RgbaImage::new(2, 3).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            for i in 0..9 {
+                w.start_file(format!("{i:02}.png"), zip::write::SimpleFileOptions::default()).unwrap();
+                w.write_all(&png).unwrap();
+            }
+            w.finish().unwrap();
+            let ctx = egui::Context::default();
+            let r = Reader::open(&ctx, 1, "Test".into(), path, 0, settings).unwrap();
+            let mut h = Harness { ctx, r, t: 0.0 };
+            h.idle(3.0); // past the bars shown on opening
+            h
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                time: Some(self.t),
+                events,
+                ..Default::default()
+            };
+            self.t += 0.05;
+            let r = &mut self.r;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                r.ui(ui);
+            });
+            out.textures_delta.clear();
+        }
+
+        /// Frames with no input for `secs`: animations finish, a tap isn't taken as half a double-tap.
+        fn idle(&mut self, secs: f64) {
+            for _ in 0..(secs / 0.05) as usize {
+                self.frame(vec![]);
+            }
+        }
+
+        fn key(&mut self, key: Key) {
+            let ev = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            self.frame(vec![ev(true)]);
+            self.frame(vec![ev(false)]);
+            self.idle(1.0);
+        }
+
+        fn button(pos: Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+        }
+
+        /// A tap (or click) at `x`, halfway down.
+        fn tap(&mut self, x: f32) {
+            let p = pos2(x, 400.0);
+            self.frame(vec![egui::Event::PointerMoved(p), Self::button(p, true)]);
+            self.frame(vec![Self::button(p, false)]);
+            self.idle(1.0);
+        }
+
+        /// A finger or mouse drag from `from` to `to` (x), in steps.
+        fn swipe(&mut self, from: f32, to: f32) {
+            let at = |x: f32| pos2(x, 400.0);
+            self.frame(vec![egui::Event::PointerMoved(at(from)), Self::button(at(from), true)]);
+            for k in 1..=8 {
+                self.frame(vec![egui::Event::PointerMoved(at(from + (to - from) * k as f32 / 8.0))]);
+            }
+            self.frame(vec![Self::button(at(to), false)]);
+            self.frame(vec![egui::Event::PointerGone]);
+            self.idle(1.0);
+        }
+
+        /// One wheel notch down (`down`) or up, over the page.
+        fn wheel(&mut self, down: bool) {
+            self.frame(vec![egui::Event::PointerMoved(pos2(600.0, 400.0))]);
+            self.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, if down { -120.0 } else { 120.0 }),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            }]);
+            self.idle(1.0);
+        }
+    }
+
+    /// Every way of turning (keys, taps, wheel, swipe) goes forward and back the right way for each layout,
+    /// reading direction and page-turn animation.
     #[test]
-    fn settings_round_trip() {
-        let s = ReaderSettings { mode: Mode::DualCover, rtl: true, anim: Anim::Slide, shadow: false, ambience: Ambience::Woods, sound: true, panels: true };
-        let d = ReaderSettings::decode(&s.encode());
-        assert_eq!((d.mode, d.rtl, d.anim, d.shadow, d.ambience, d.sound, d.panels), (s.mode, s.rtl, s.anim, s.shadow, s.ambience, s.sound, s.panels));
-        assert!(ReaderSettings::decode("Dual,true,Curl").shadow, "older saved settings keep the shadow");
+    fn every_input_turns_the_right_way() {
+        for mode in [Mode::Single, Mode::Dual, Mode::DualCover] {
+            // Where the first forward turn lands: the next spread.
+            let next = match mode {
+                Mode::Single | Mode::DualCover => 1,
+                Mode::Dual => 2,
+            };
+            for rtl in [false, true] {
+                for anim in [Anim::None, Anim::Slide, Anim::Curl] {
+                    let case = format!("{mode:?} {} {anim:?}", if rtl { "rtl" } else { "ltr" });
+                    let mut h = Harness::new(ReaderSettings { mode, rtl, anim, shadow: true, ambience: Ambience::Off, sound: false });
+                    let turns = |what: &str, h: &mut Harness, forward: &dyn Fn(&mut Harness), back: &dyn Fn(&mut Harness)| {
+                        forward(h);
+                        assert_eq!(h.r.page, next, "{case}: {what} forward");
+                        forward(h);
+                        assert!(h.r.page > next, "{case}: {what} forward again");
+                        back(h);
+                        assert_eq!(h.r.page, next, "{case}: {what} back");
+                        back(h);
+                        assert_eq!(h.r.page, 0, "{case}: {what} back to the start");
+                    };
+                    // Reading right to left, the next page is to the left: left arrow, left third, swipe right.
+                    let (next_key, prev_key) = if rtl { (Key::ArrowLeft, Key::ArrowRight) } else { (Key::ArrowRight, Key::ArrowLeft) };
+                    turns("arrow keys", &mut h, &|h| h.key(next_key), &|h| h.key(prev_key));
+                    turns("space / page up", &mut h, &|h| h.key(Key::Space), &|h| h.key(Key::PageUp));
+                    turns("page down / page up", &mut h, &|h| h.key(Key::PageDown), &|h| h.key(Key::PageUp));
+                    let (next_x, prev_x) = if rtl { (100.0, 1100.0) } else { (1100.0, 100.0) };
+                    turns("taps", &mut h, &|h| h.tap(next_x), &|h| h.tap(prev_x));
+                    turns("wheel", &mut h, &|h| h.wheel(true), &|h| h.wheel(false));
+                    // Swipe the next page in from its side: right to left reading left to right.
+                    turns("swipes", &mut h, &|h| h.swipe(next_x, prev_x), &|h| h.swipe(prev_x, next_x));
+                    h.key(Key::End);
+                    assert_eq!(h.r.spread_at(h.r.page), h.r.spread_at(8), "{case}: End");
+                    h.key(Key::Home);
+                    assert_eq!(h.r.page, 0, "{case}: Home");
+                }
+            }
+        }
     }
 
     #[test]

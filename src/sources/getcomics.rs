@@ -99,8 +99,9 @@ fn matches_issue(post_title: &str, series_name: &str, number: &str) -> bool {
 }
 
 /// Find a specific issue on GetComics and load its post (with the download link).
-/// `year` (the release year) breaks ties between volumes that share a name.
-pub fn find_issue(series_name: &str, year: Option<i32>, number: &str) -> Result<Option<SeriesInfo>, String> {
+/// `year` (the release year) breaks ties between volumes that share a name; `began` (the run's first year)
+/// finds packs of older runs.
+pub fn find_issue(series_name: &str, year: Option<i32>, began: Option<i32>, number: &str) -> Result<Option<SeriesInfo>, String> {
     let page = GetComics.search(&format!("{series_name} #{number}"), 1, 30, ListSort::Relevance)?;
     let mut hits: Vec<&Listing> = page.items.iter().filter(|l| matches_issue(&l.title, series_name, number)).collect();
     if let Some(y) = year {
@@ -111,7 +112,51 @@ pub fn find_issue(series_name: &str, year: Option<i32>, number: &str) -> Result<
     }
     match hits.first() {
         Some(l) => GetComics.series(&l.url).map(Some),
-        None => Ok(None),
+        None => find_in_pack(series_name, year, began, number),
+    }
+}
+
+/// Older runs are often only posted as packs ("#1 – 150 (2011-2024)", one file per range): the range
+/// holding the issue, as the post's only issue.
+fn find_in_pack(series_name: &str, year: Option<i32>, began: Option<i32>, number: &str) -> Result<Option<SeriesInfo>, String> {
+    let Ok(n) = number.parse::<f64>() else { return Ok(None) };
+    let near = |title: &str| year.is_none_or(|y| super::year_span(title).is_none_or(|(a, b)| (a as i32 - 1..=b as i32 + 1).contains(&y)));
+    for mut info in packs(series_name, began.or(year))? {
+        if let Some(part) = info.issues.iter().find(|i| in_range(&i.title, n) && near(&i.title)).cloned() {
+            info.issues = vec![part];
+            return Ok(Some(info));
+        }
+    }
+    Ok(None)
+}
+
+/// A run's pack posts (up to three), each with its files (ranges) as issues. `began` is the run's first year.
+pub fn packs(series_name: &str, began: Option<i32>) -> Result<Vec<SeriesInfo>, String> {
+    // Search finds a pack by the year its title starts with ("TMNT 2011" finds "(2011-2024)"), not by later years.
+    let page = GetComics.search(&format!("{series_name} {}", began.map(|y| y.to_string()).unwrap_or_default()), 1, 30, ListSort::Relevance)?;
+    page.items
+        .iter()
+        .filter(|l| {
+            let (series, num) = split_title(&l.title);
+            num.is_empty()
+                && l.title.contains(" #")
+                && norm_series(&series) == norm_series(series_name)
+                && began.is_none_or(|y| super::year_span(&l.title).is_some_and(|(a, b)| (a as i32 - 1..=b as i32 + 1).contains(&y)))
+        })
+        .take(3)
+        .map(|l| GetComics.series(&l.url))
+        .collect()
+}
+
+/// "Title #1 – 15 (2011-2012)" holds issue 1 to 15.
+pub fn in_range(title: &str, n: f64) -> bool {
+    let Some((_, rest)) = title.rsplit_once(" #") else { return false };
+    let num = |s: &str| s.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>();
+    let a = num(rest);
+    let after = rest[a.len()..].trim_start().trim_start_matches(['-', '–', '—']).trim_start();
+    match (a.parse::<f64>(), num(after).parse::<f64>()) {
+        (Ok(a), Ok(b)) => (a..=b).contains(&n),
+        _ => false,
     }
 }
 
@@ -323,6 +368,23 @@ mod tests {
       "title":{"rendered":"Teenage Mutant Ninja Turtles #1 &#8211; 150 + Annuals (2011-2024)"},
       "content":{"rendered":"<p style=\"text-align: center;\"><strong>Teenage Mutant Ninja Turtles #1 &#8211; 85 + Annuals (2011-2018)<\/strong><br \/>\n<strong>Language :<\/strong> English | <strong>Year :<\/strong> 2011-2018 | <strong>Size :<\/strong> 4.3 GB<\/p>\n<p><div class=\"aio-button-center\"><div class=\"aio-pulse\"><a href=\"https:\/\/readcomicsonline.ru\/comic\/tmnt\" class=\"aio-red\" title=\"Read Online\" rel=\"nofollow\">Read Online<\/a><\/div><\/div>\n<ul>\n<li>Teenage Mutant Ninja Turtles #1 &#8211; 15 (2011-2012) (467 MB)<strong> :<\/strong><br \/>\n<strong><a rel=\"nofollow\" href=\"http:\/\/getcomics.org\/dls\/AAA\"><span>Main Server<\/span><\/a> | <a href=\"https:\/\/vikingfile.com\/f\/N6\"> <span>VIKINGFILE<\/span><\/a> | <a rel=\"nofollow\" href=\"http:\/\/getcomics.org\/dls\/BBB\"><span>PIXELDRAIN<\/span><\/a><\/strong><\/li>\n<li>Teenage Mutant Ninja Turtles #16 &#8211; 26 (2012-2013) (484 MB)<strong> :<\/strong><br \/>\n<strong><a rel=\"nofollow\" href=\"http:\/\/getcomics.org\/dls\/CCC\"><span>Main Server<\/span><\/a><\/strong><\/li>\n<\/ul>\n<ul>\n<li>If you have any difficulties, see <a href=\"https:\/\/getcomics.info\/how-to-download\/\">this page<\/a>.<\/li>\n<\/ul>"},
       "jetpack_featured_media_url":""}]"#;
+
+    #[test]
+    #[ignore = "live: hits getcomics.org"]
+    fn live_issue_only_in_a_pack() {
+        let info = find_issue("Teenage Mutant Ninja Turtles", Some(2012), Some(2011), "16").unwrap().expect("found in the pack");
+        assert_eq!(info.issues.len(), 1);
+        assert!(in_range(&info.issues[0].title, 16.0), "{}", info.issues[0].title);
+        assert!(info.issues[0].url.contains("/dls/"));
+    }
+
+    #[test]
+    fn issue_ranges() {
+        assert!(in_range("Teenage Mutant Ninja Turtles #1 – 15 (2011-2012)", 1.0));
+        assert!(in_range("Teenage Mutant Ninja Turtles #1 – 15 (2011-2012)", 15.0));
+        assert!(!in_range("Teenage Mutant Ninja Turtles #1 – 15 (2011-2012)", 16.0));
+        assert!(!in_range("Teenage Mutant Ninja Turtles #24 (2026)", 24.0), "a single issue is not a range");
+    }
 
     #[test]
     fn pack_lists_each_file() {
