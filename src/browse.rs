@@ -17,6 +17,11 @@ pub struct BrowseState {
     active_query: Option<String>,
     page: u32,
     sort: ListSort,
+    /// Year range of loaded results as typed (blank = open end), applied on this side: sites can't filter by comic year.
+    year_from: String,
+    year_to: String,
+    /// Publisher of loaded results; empty = any.
+    publisher: String,
     /// Comic sites list one issue per post: show a card per series instead (setting "browse_by_series").
     pub(crate) by_series: bool,
     /// The current search is one series' issues (opened from a series card or an issue page): list them, ungrouped.
@@ -70,6 +75,16 @@ impl BrowseState {
             (true, Err(_), Some(Ok(cur))) => cur.total_pages = self.page,
             (_, res, _) => self.listing = Some(res),
         }
+    }
+
+    fn filtered(&self) -> bool {
+        parse_year(&self.year_from) != 0 || parse_year(&self.year_to) != 0 || !self.publisher.is_empty()
+    }
+
+    /// Loaded results that pass the year and publisher filters.
+    fn shown(&self, items: &[sources::Listing]) -> Vec<sources::Listing> {
+        let (from, to) = (parse_year(&self.year_from), parse_year(&self.year_to));
+        items.iter().filter(|i| keep(i, from, to, &self.publisher)).cloned().collect()
     }
 
     /// Infinite scroll: more pages than are loaded (for open-ended sites, the last page came back full).
@@ -145,6 +160,18 @@ impl BrowseState {
             ctx.request_repaint();
         });
     }
+}
+
+/// Whether a result passes the year range (0 = open end) and publisher filters. Undated results fail a year range.
+fn keep(item: &sources::Listing, from: u32, to: u32, publisher: &str) -> bool {
+    let years_ok = (from == 0 && to == 0)
+        || sources::year_span(&item.title).is_some_and(|(a, b)| (from == 0 || b >= from) && (to == 0 || a <= to));
+    years_ok && (publisher.is_empty() || sources::publisher_from_link(&item.url) == publisher)
+}
+
+/// A typed year; anything else (blank, partial) is an open end.
+fn parse_year(s: &str) -> u32 {
+    s.trim().parse().ok().filter(|y| (1900..2200).contains(y)).unwrap_or(0)
 }
 
 fn net_hint(e: String) -> String {
@@ -351,6 +378,34 @@ impl App {
                                 self.browse.page = 1;
                                 self.browse.load(&self.tx, &ctx);
                             }
+                            ui.horizontal(|ui| {
+                                ui.label("Years");
+                                ui.add(egui::TextEdit::singleline(&mut self.browse.year_from).hint_text("any").desired_width(44.0));
+                                ui.label("–");
+                                ui.add(egui::TextEdit::singleline(&mut self.browse.year_to).hint_text("any").desired_width(44.0));
+                            })
+                            .response
+                            .on_hover_text("Release years in the titles, e.g. 2014–2014 for a pack spanning 2011–2024");
+                            let mut publishers: Vec<String> = match &self.browse.listing {
+                                Some(Ok(l)) => l.items.iter().map(|i| sources::publisher_from_link(&i.url)).filter(|p| !p.is_empty()).collect(),
+                                _ => vec![],
+                            };
+                            publishers.sort();
+                            publishers.dedup();
+                            if !publishers.is_empty() || !self.browse.publisher.is_empty() {
+                                let shown = if self.browse.publisher.is_empty() { "Any publisher" } else { self.browse.publisher.as_str() }.to_string();
+                                egui::ComboBox::from_id_salt("browse_publisher").selected_text(shown).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.browse.publisher, String::new(), "Any publisher");
+                                    for p in publishers {
+                                        ui.selectable_value(&mut self.browse.publisher, p.clone(), p);
+                                    }
+                                });
+                            }
+                            if self.browse.filtered() && ui.button("Clear filters").clicked() {
+                                self.browse.year_from.clear();
+                                self.browse.year_to.clear();
+                                self.browse.publisher.clear();
+                            }
                         });
                         crate::sortbar::group(ui, "Results", |ui| self.browse_pager(ui, &ctx));
                     }
@@ -382,7 +437,15 @@ impl App {
         let grouped = self.browse.by_series && !self.browse.series_search && !series_source;
         egui::CentralPanel::default().show(ui, |ui| {
             if self.browse.tracker.is_some() || self.browse.tracker_loading {
-                let found = self.browse.tracker.clone();
+                // Runs overlapping the year range (an ongoing or undated end is open).
+                let (from, to) = (parse_year(&self.browse.year_from) as i64, parse_year(&self.browse.year_to) as i64);
+                let found = self.browse.tracker.clone().map(|r| {
+                    r.map(|v| {
+                        v.into_iter()
+                            .filter(|(s, _)| (to == 0 || s.year_began <= to) && (from == 0 || s.year_end == 0 || s.year_end >= from))
+                            .collect::<Vec<_>>()
+                    })
+                });
                 let n = match &found {
                     Some(Ok(v)) => v.len().to_string(),
                     _ => String::new(),
@@ -434,17 +497,24 @@ impl App {
                 ui.add_space(4.0);
                 ui.strong(format!("Issues on {}", self.browse.source().name()));
             }
-            let items = match &self.browse.listing {
-                Some(Ok(l)) if grouped => series_cards(&l.items),
-                Some(Ok(l)) => l.items.iter().map(|i| (i.clone(), None, i.title.clone())).collect::<Vec<_>>(),
+            let shown = match &self.browse.listing {
+                Some(Ok(l)) => self.browse.shown(&l.items),
                 Some(Err(e)) => {
                     ui.colored_label(theme::FAILED, e);
                     return;
                 }
                 None => return,
             };
+            let items = if grouped {
+                series_cards(&shown)
+            } else {
+                shown.into_iter().map(|i| { let t = i.title.clone(); (i, None, t) }).collect::<Vec<_>>()
+            };
             if items.is_empty() {
-                widgets::empty_state(ui, "No results", "", &[]);
+                // Filters can hide a whole page: let the user ask for the next rather than loading every page.
+                let more = self.browse.filtered() && self.browse.has_more();
+                let (line, buttons): (&str, &[&str]) = if more { ("None of the loaded results match the filters.", &["Load more"]) } else { ("", &[]) };
+                want_more = widgets::empty_state(ui, "No results", line, buttons).is_some();
                 return;
             }
             let (card, _) = crate::sortbar::scaled_card(ui.ctx(), CARD, COVER_H);
@@ -767,20 +837,25 @@ impl App {
 }
 
 /// One card per series among the loaded posts, in order of first appearance: (card, series name, a post title for
-/// pulling). The card shows the newest post's cover and the number of loaded posts.
+/// pulling). The card shows the newest post's cover and the number of loaded posts. Posts without an issue number
+/// (packs like "#1 – 150 (2011-2024)", trades) stay post cards: a pack is often an older run of the same name.
 fn series_cards(items: &[sources::Listing]) -> Vec<(sources::Listing, Option<String>, String)> {
-    let mut groups: Vec<(String, Vec<&sources::Listing>)> = Vec::new();
+    // Key None: a post on its own.
+    let mut groups: Vec<(Option<String>, String, Vec<&sources::Listing>)> = Vec::new();
     for item in items {
-        let name = sources::series_name(&item.title);
-        let key = sources::norm_series(&name);
-        match groups.iter_mut().find(|g| sources::norm_series(&g.0) == key) {
-            Some(g) => g.1.push(item),
-            None => groups.push((name, vec![item])),
+        let (name, number) = sources::split_title(&item.title);
+        let key = (!number.is_empty()).then(|| sources::norm_series(&name));
+        match groups.iter_mut().find(|g| key.is_some() && g.0 == key) {
+            Some(g) => g.2.push(item),
+            None => groups.push((key, name, vec![item])),
         }
     }
     groups
         .into_iter()
-        .map(|(name, posts)| {
+        .map(|(key, name, posts)| {
+            if key.is_none() {
+                return (posts[0].clone(), None, posts[0].title.clone());
+            }
             let subtitle = if posts.len() == 1 { posts[0].subtitle.clone() } else { format!("{} posts", posts.len()) };
             let card = sources::Listing { title: name.clone(), url: posts[0].url.clone(), cover: posts[0].cover.clone(), subtitle };
             (card, Some(name), posts[0].title.clone())
@@ -838,6 +913,23 @@ mod tests {
             summary,
             [("Batman", Some("Batman"), "b3", "2 posts", "Batman #3 (2026)"), ("Saga", Some("Saga"), "s1", "Marvel", "Saga #1 (2026)")]
         );
+        let items = [post("TMNT #24 (2026)", "t24"), post("TMNT #1 – 150 + Annuals (2011-2024)", "pack"), post("TMNT #23 (2026)", "t23")];
+        let cards = series_cards(&items);
+        let summary: Vec<_> = cards.iter().map(|(c, g, _)| (c.title.as_str(), g.as_deref(), c.url.as_str())).collect();
+        assert_eq!(summary, [("TMNT", Some("TMNT"), "t24"), ("TMNT #1 – 150 + Annuals (2011-2024)", None, "pack")], "a pack is its own post card");
+    }
+
+    #[test]
+    fn filters_by_year_span_and_publisher() {
+        let post = |t: &str, u: &str| sources::Listing { title: t.into(), url: u.into(), ..Default::default() };
+        let pack = post("TMNT #1 – 150 + Annuals (2011-2024)", "https://getcomics.org/other-comics/tmnt-pack/");
+        let new = post("TMNT #24 (2026)", "https://getcomics.org/other-comics/tmnt-24/");
+        let bat = post("Batman #3 (2026)", "https://getcomics.org/dc/batman-3/");
+        assert!(keep(&pack, 2014, 2014, "") && !keep(&new, 2014, 2014, ""), "inside a pack's span");
+        assert!(keep(&new, 2025, 0, "") && !keep(&pack, 2025, 0, ""), "open end");
+        assert!(!keep(&post("TMNT Omnibus", "x"), 2014, 0, ""), "undated fails a year range");
+        assert!(keep(&bat, 0, 0, "DC Comics") && !keep(&new, 0, 0, "DC Comics"));
+        assert_eq!((parse_year(" 2014 "), parse_year("201"), parse_year("")), (2014, 0, 0));
     }
 
     #[test]

@@ -104,6 +104,8 @@ pub fn find_issue(series_name: &str, year: Option<i32>, number: &str) -> Result<
     let page = GetComics.search(&format!("{series_name} #{number}"), 1, 30, ListSort::Relevance)?;
     let mut hits: Vec<&Listing> = page.items.iter().filter(|l| matches_issue(&l.title, series_name, number)).collect();
     if let Some(y) = year {
+        // A post dated years away is another run of the same name (TMNT #2 (2024) is not TMNT #2 of 2011).
+        hits.retain(|l| near_year(&l.title, y));
         // Prefer posts tagged with the release year (or the year before, for late-December releases).
         hits.sort_by_key(|l| !(l.title.contains(&format!("({y})")) || l.title.contains(&format!("({})", y - 1))));
     }
@@ -111,6 +113,11 @@ pub fn find_issue(series_name: &str, year: Option<i32>, number: &str) -> Result<
         Some(l) => GetComics.series(&l.url).map(Some),
         None => Ok(None),
     }
+}
+
+/// A post's year (if it has one) within a year of an issue's release: the same run, not a namesake.
+fn near_year(post_title: &str, year: i32) -> bool {
+    super::title_year(post_title).is_none_or(|py| (py - year as i64).abs() <= 1)
 }
 
 fn parse_posts(json: &str) -> Result<Vec<Post>, String> {
@@ -142,11 +149,15 @@ fn to_listing(p: &Post) -> Listing {
     Listing { title: html_text(&p.title.rendered), url: p.link.clone(), cover: p.jetpack_featured_media_url.clone(), subtitle: meta.join(" · ") }
 }
 
-/// "Batman – Bad Seeds #2 (2026)" -> ("Batman – Bad Seeds", "2"). Packs keep their whole title.
+/// "Batman – Bad Seeds #2 (2026)" -> ("Batman – Bad Seeds", "2"). Packs keep their whole title; a range
+/// ("#1 – 150 + Annuals", "#1-3") is a pack too: its series, no number.
 pub(crate) fn split_title(title: &str) -> (String, String) {
     if let Some((series, rest)) = title.rsplit_once(" #") {
         let number: String = rest.chars().take_while(|c| !c.is_whitespace() && *c != '(').collect();
-        return (series.trim().to_string(), number);
+        let after = rest[number.len()..].trim_start();
+        let range = number.chars().skip(1).any(|c| matches!(c, '-' | '–' | '—'))
+            || after.starts_with(['-', '–', '—', '+', '&']);
+        return (series.trim().to_string(), if range { String::new() } else { number });
     }
     let series = match title.rfind(" (") {
         Some(i) if title[i + 2..].starts_with(|c: char| c.is_ascii_digit()) => &title[..i],
@@ -155,7 +166,7 @@ pub(crate) fn split_title(title: &str) -> (String, String) {
     (series.trim().to_string(), String::new())
 }
 
-fn publisher_from_link(link: &str) -> String {
+pub(crate) fn publisher_from_link(link: &str) -> String {
     let seg = link.split('/').nth(3).unwrap_or_default();
     match seg {
         "dc" => "DC Comics".into(),
@@ -197,15 +208,14 @@ fn to_series(p: &Post) -> SeriesInfo {
     }
 
     let year = info_field(&text, "Year");
-    let issue = Issue {
-        id: p.id.to_string(),
-        title: title.clone(),
-        number,
-        url,
-        size: info_field(&text, "Size"),
-        date: p.date.chars().take(10).collect(),
-        links,
-    };
+    let date: String = p.date.chars().take(10).collect();
+    let parts = pack_parts(&doc, p.id, &date);
+    let mut issues = Vec::new();
+    // A pack whose files are only in its list: the list is the download, not the post's own "Read Online".
+    if !url.is_empty() || parts.is_empty() {
+        issues.push(Issue { id: p.id.to_string(), title: title.clone(), number, url, size: info_field(&text, "Size"), date, links });
+    }
+    issues.extend(parts);
     SeriesInfo {
         source: "getcomics".into(),
         title: series_title,
@@ -216,8 +226,41 @@ fn to_series(p: &Post) -> SeriesInfo {
         publisher: publisher_from_link(&p.link),
         writers: vec![],
         year: year.chars().filter(|c| c.is_ascii_digit()).take(4).collect(),
-        issues: vec![issue],
+        issues,
     }
+}
+
+/// A pack post's list of files: one `<li>` per range or issue ("Title #1 – 15 (2011-2012) (467 MB) :" then
+/// Main Server | TERABOX | … | PIXELDRAIN). The first getcomics `/dls/` link is the file; the rest are mirrors.
+fn pack_parts(doc: &Html, post_id: u64, date: &str) -> Vec<Issue> {
+    let (li, a) = (Selector::parse("li").unwrap(), Selector::parse("a").unwrap());
+    let mut out = Vec::new();
+    for item in doc.select(&li) {
+        let anchors: Vec<(String, String)> = item
+            .select(&a)
+            .map(|e| (e.text().collect::<String>().trim().to_string(), e.value().attr("href").unwrap_or_default().replacen("http://", "https://", 1)))
+            .collect();
+        let Some(main) = anchors.iter().position(|(_, h)| h.contains("getcomics.org/dls/")) else { continue };
+        let text = item.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+        let label = text.split(" :").next().unwrap_or_default().trim();
+        // "Title (2011-2012) (467 MB)": the last parenthesis is the size when it ends in B.
+        let (title, size) = match label.rsplit_once(" (") {
+            Some((t, s)) if s.ends_with("B)") => (t.trim(), s.trim_end_matches(')')),
+            _ => (label, ""),
+        };
+        let mut links = anchors.clone();
+        let (_, url) = links.remove(main);
+        out.push(Issue {
+            id: format!("{post_id}:{}", out.len()),
+            title: title.to_string(),
+            number: split_title(title).1,
+            url,
+            size: size.to_string(),
+            date: date.to_string(),
+            links: links.into_iter().filter(|(_, h)| !h.is_empty()).collect(),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -266,5 +309,33 @@ mod tests {
         assert_eq!(split_title("Saga #66 (2026)"), ("Saga".into(), "66".into()));
         assert_eq!(split_title("X-Men Omnibus Vol. 2 (2024)"), ("X-Men Omnibus Vol. 2".into(), "".into()));
         assert_eq!(split_title("Absolute Batman #12.5 (2026)"), ("Absolute Batman".into(), "12.5".into()));
+        let tmnt = ("Teenage Mutant Ninja Turtles".to_string(), String::new());
+        assert_eq!(split_title("Teenage Mutant Ninja Turtles #1 – 150 + Annuals (2011-2024)"), tmnt, "range pack");
+        assert_eq!(split_title("Teenage Mutant Ninja Turtles #1-3 (2024)"), tmnt);
+        assert_eq!(split_title("Teenage Mutant Ninja Turtles #1 + Annual (2024)"), tmnt);
+        assert_eq!(split_title("Spider-Man #-1 (1997)"), ("Spider-Man".into(), "-1".into()), "issue minus one");
+        assert!(near_year("TMNT #2 (2012)", 2011) && near_year("TMNT #2", 2011) && !near_year("TMNT #2 (2024)", 2011));
+        assert!(!matches_issue("Teenage Mutant Ninja Turtles #1 – 150 + Annuals (2011-2024)", "Teenage Mutant Ninja Turtles", "1"));
+    }
+
+    /// The TMNT pack post (live 2026-12-05), trimmed to two of its list items and the notes list.
+    const PACK: &str = r#"[{"id":12345,"date":"2018-08-24T10:00:00","link":"https:\/\/getcomics.org\/other-comics\/teenage-mutant-ninja-turtles-1-45-annual\/",
+      "title":{"rendered":"Teenage Mutant Ninja Turtles #1 &#8211; 150 + Annuals (2011-2024)"},
+      "content":{"rendered":"<p style=\"text-align: center;\"><strong>Teenage Mutant Ninja Turtles #1 &#8211; 85 + Annuals (2011-2018)<\/strong><br \/>\n<strong>Language :<\/strong> English | <strong>Year :<\/strong> 2011-2018 | <strong>Size :<\/strong> 4.3 GB<\/p>\n<p><div class=\"aio-button-center\"><div class=\"aio-pulse\"><a href=\"https:\/\/readcomicsonline.ru\/comic\/tmnt\" class=\"aio-red\" title=\"Read Online\" rel=\"nofollow\">Read Online<\/a><\/div><\/div>\n<ul>\n<li>Teenage Mutant Ninja Turtles #1 &#8211; 15 (2011-2012) (467 MB)<strong> :<\/strong><br \/>\n<strong><a rel=\"nofollow\" href=\"http:\/\/getcomics.org\/dls\/AAA\"><span>Main Server<\/span><\/a> | <a href=\"https:\/\/vikingfile.com\/f\/N6\"> <span>VIKINGFILE<\/span><\/a> | <a rel=\"nofollow\" href=\"http:\/\/getcomics.org\/dls\/BBB\"><span>PIXELDRAIN<\/span><\/a><\/strong><\/li>\n<li>Teenage Mutant Ninja Turtles #16 &#8211; 26 (2012-2013) (484 MB)<strong> :<\/strong><br \/>\n<strong><a rel=\"nofollow\" href=\"http:\/\/getcomics.org\/dls\/CCC\"><span>Main Server<\/span><\/a><\/strong><\/li>\n<\/ul>\n<ul>\n<li>If you have any difficulties, see <a href=\"https:\/\/getcomics.info\/how-to-download\/\">this page<\/a>.<\/li>\n<\/ul>"},
+      "jetpack_featured_media_url":""}]"#;
+
+    #[test]
+    fn pack_lists_each_file() {
+        let s = to_series(&parse_posts(PACK).unwrap()[0]);
+        assert_eq!(s.title, "Teenage Mutant Ninja Turtles");
+        let rows: Vec<_> = s.issues.iter().map(|i| (i.id.as_str(), i.title.as_str(), i.number.as_str(), i.size.as_str(), i.url.as_str())).collect();
+        assert_eq!(
+            rows,
+            [
+                ("12345:0", "Teenage Mutant Ninja Turtles #1 – 15 (2011-2012)", "", "467 MB", "https://getcomics.org/dls/AAA"),
+                ("12345:1", "Teenage Mutant Ninja Turtles #16 – 26 (2012-2013)", "", "484 MB", "https://getcomics.org/dls/CCC"),
+            ]
+        );
+        assert_eq!(s.issues[0].links, [("VIKINGFILE".into(), "https://vikingfile.com/f/N6".into()), ("PIXELDRAIN".into(), "https://getcomics.org/dls/BBB".into())]);
     }
 }

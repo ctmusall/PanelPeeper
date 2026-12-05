@@ -84,11 +84,24 @@ pub fn all() -> Vec<&'static dyn Source> {
     vec![&getcomics::GetComics, &weebcentral::WeebCentral, &metron_src::Metron]
 }
 
-pub(crate) use getcomics::{norm_series, split_title};
+pub(crate) use getcomics::{norm_series, publisher_from_link, split_title};
 
 /// Year in a post title: "Batman #2 (2026)" -> 2026.
 pub fn title_year(title: &str) -> Option<i64> {
     title.match_indices('(').filter_map(|(i, _)| title.get(i + 1..i + 5)?.parse().ok()).rfind(|y| (1900..2200).contains(y))
+}
+
+/// Years a post title covers: "Batman #2 (2026)" -> 2026..2026, "TMNT #1 – 150 (2011-2024)" -> 2011..2024.
+pub fn year_span(title: &str) -> Option<(u32, u32)> {
+    let years: Vec<u32> = title
+        .split('(')
+        .skip(1)
+        .flat_map(|part| part.split(')').next().unwrap_or_default().split(|c: char| !c.is_ascii_digit()))
+        .filter(|d| d.len() == 4)
+        .filter_map(|d| d.parse().ok())
+        .filter(|y| (1900..2200).contains(y))
+        .collect();
+    Some((*years.iter().min()?, *years.iter().max()?))
 }
 
 /// Series name from a post title: "Batman #2 (2026)" -> "Batman".

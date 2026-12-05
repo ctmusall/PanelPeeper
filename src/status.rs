@@ -114,6 +114,8 @@ pub struct Hit {
     pub read: ReadStatus,
     /// Tracker series the comic's series is linked to.
     metron_series: Option<i64>,
+    /// Release year in the file name ("TMNT (2024) 001 (2024).cbr"): tells runs of one name apart.
+    year: Option<i64>,
 }
 
 /// Which library comic is this issue: by tracker issue, by site download (source key), or by series name and number.
@@ -126,6 +128,11 @@ pub struct Matcher {
     by_series: HashMap<String, Hit>,
     /// Tracker issues marked owned or read by hand: read.
     marked: HashMap<i64, bool>,
+}
+
+/// The file's release year (if known) within a year of the issue's (if known).
+fn near(h: &Hit, year: Option<i32>) -> bool {
+    h.year.zip(year).is_none_or(|(f, y)| (f - y as i64).abs() <= 1)
 }
 
 /// Keep the hit with a file on this device over one on a network folder.
@@ -145,7 +152,8 @@ impl Matcher {
     pub fn build(comics: &[Comic], marked: &[(i64, bool)]) -> Matcher {
         let mut m = Matcher { marked: marked.iter().copied().collect(), ..Default::default() };
         for c in comics {
-            let hit = Hit { comic: c.id, streamed: c.streamed(), read: read_status(c), metron_series: c.series_metron_id };
+            let file = c.path.rsplit(['/', '\\']).next().unwrap_or_default();
+            let hit = Hit { comic: c.id, streamed: c.streamed(), read: read_status(c), metron_series: c.series_metron_id, year: crate::sources::title_year(file) };
             if let Some(id) = c.metron_issue_id {
                 put(&mut m.by_issue, id, hit);
             }
@@ -169,19 +177,23 @@ impl Matcher {
         m
     }
 
-    /// By series name and number. With `metron_series`, comics linked to another tracker series don't count.
-    fn by_name(&self, series: &str, number: &str, metron_series: Option<i64>) -> Option<Hit> {
+    /// By series name and number. With `metron_series`, comics linked to another tracker series don't count; with
+    /// `year` (the issue's release year), nor do files released years apart (another run of the same name).
+    fn by_name(&self, series: &str, number: &str, metron_series: Option<i64>, year: Option<i32>) -> Option<Hit> {
         if number.is_empty() {
             return None;
         }
         let hits = self.by_name.get(&(norm_series(series), norm_number(number)))?;
-        best(hits.iter().filter(|h| metron_series.is_none() || h.metron_series.is_none() || h.metron_series == metron_series))
+        best(hits.iter().filter(|h| {
+            (metron_series.is_none() || h.metron_series.is_none() || h.metron_series == metron_series)
+                && near(h, year)
+        }))
     }
 
     /// A Browse card for one post ("Saga #7 (2026)").
     pub fn title(&self, post_title: &str) -> Option<Hit> {
         let (series, number) = split_title(post_title);
-        self.by_name(&series, &number, None)
+        self.by_name(&series, &number, None, None)
     }
 
     /// A Browse card for a whole series: any comic of it.
@@ -198,18 +210,24 @@ impl Matcher {
             } else if issue.number.is_empty() {
                 self.title(&issue.title)
             } else {
-                self.by_name(&s.title, &issue.number, None)
+                self.by_name(&s.title, &issue.number, None, None)
             }
         })
     }
 
     /// A tracker issue: linked to it, the same number in a linked series, else the same series name and number.
+    /// A comic file released years from the issue is never it, even when linked (a wrong match made the link).
     pub fn issue(&self, is: &MIssue) -> Option<Hit> {
-        self.by_issue
-            .get(&is.id)
-            .or_else(|| self.by_series_num.get(&(is.series_id, norm_number(&is.number))))
+        if crate::anilist::is_manga(is.id) {
+            return self.by_issue.get(&is.id).or_else(|| self.by_series_num.get(&(is.series_id, norm_number(&is.number)))).copied();
+        }
+        let year = is.year();
+        [self.by_issue.get(&is.id), self.by_series_num.get(&(is.series_id, norm_number(&is.number)))]
+            .into_iter()
+            .flatten()
+            .find(|h| near(h, year))
             .copied()
-            .or_else(|| if crate::anilist::is_manga(is.id) { None } else { self.by_name(&is.series_name, &is.number, Some(is.series_id)) })
+            .or_else(|| self.by_name(&is.series_name, &is.number, Some(is.series_id), year))
     }
 
     /// Read from the comic, else as marked by hand.
@@ -338,6 +356,20 @@ mod tests {
         assert_eq!(status(m.title("Saga #7 (2026)")), FileStatus::OnNetwork);
         assert_eq!(status(m.issue(&tracker)), FileStatus::OnNetwork);
         assert_eq!(status(m.series("Saga")), FileStatus::OnNetwork);
+    }
+
+    #[test]
+    fn a_namesake_run_is_not_this_issue() {
+        let path = "C:/Comics/TMNT/Teenage Mutant Ninja Turtles (2024) 001 (2024) (digital).cbr";
+        let m = Matcher::build(&[Comic { id: 7, series: "Teenage Mutant Ninja Turtles".into(), number: "1".into(), path: path.into(), ..Default::default() }], &[]);
+        let is = |store: &str| MIssue { id: 1, series_id: 9, series_name: "Teenage Mutant Ninja Turtles".into(), number: "1".into(), store_date: store.into(), ..Default::default() };
+        assert_eq!(status(m.issue(&is("2011-08-24"))), FileStatus::NotDownloaded, "2011 run");
+        assert_eq!(status(m.issue(&is("2024-07-10"))), FileStatus::OnDevice, "2024 run");
+        assert_eq!(status(m.issue(&is(""))), FileStatus::OnDevice, "undated issue");
+        // Linked to the 2011 run (and its #1) by a wrong download: still not the 2011 issue.
+        let linked = Comic { id: 7, series: "Teenage Mutant Ninja Turtles".into(), number: "1".into(), path: path.into(), series_metron_id: Some(9), metron_issue_id: Some(1), ..Default::default() };
+        let m = Matcher::build(&[linked], &[]);
+        assert_eq!(status(m.issue(&is("2011-08-24"))), FileStatus::NotDownloaded, "linked to the wrong run");
     }
 
     #[test]
