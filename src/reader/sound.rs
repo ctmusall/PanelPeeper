@@ -1,4 +1,4 @@
-//! Reader sound, synthesized live (no audio files): the page turn, and ambient sound for the reading spot: surf for the beach,
+//! Reader sound: a recorded page turn, and ambient sound for the reading spot, synthesized live: surf for the beach,
 //! wind and birdsong for the meadow, wind through trees, rustling leaves and birds for the woods.
 
 use super::ambient::Ambience;
@@ -112,6 +112,8 @@ struct Song {
 
 pub(crate) struct Synth {
     sr: f32,
+    /// Seconds played. Counted in f64: an f32 stops growing by single samples after some minutes.
+    clock: f64,
     t: f32,
     rng: u32,
     lp: [Lp; 4],
@@ -120,17 +122,17 @@ pub(crate) struct Synth {
     next_song: f32,
     song: Option<Song>,
     phase: f32,
-    /// A page turn in progress: when it started, and its pitch (each one a little different).
+    /// A page turn in progress: the sample it is at, and its pitch (each one a little different).
     flip: Option<(f32, f32)>,
-    flip_lp: [Lp; 2],
 }
 
-/// Seconds a page turn sounds.
-const FLIP_LEN: f32 = 0.4;
+/// The page turn: 16-bit little-endian mono samples at [`FLIP_RATE`] ("page flip" by freesound_community, Pixabay).
+const FLIP: &[u8] = include_bytes!("../../assets/page-turn.pcm");
+const FLIP_RATE: f32 = 44100.0;
 
 impl Synth {
     pub(crate) fn new(sr: f32) -> Synth {
-        Synth { sr, t: 0.0, rng: 0x1234_5678, lp: Default::default(), wave_start: 0.0, wave_len: 8.0, next_song: 2.0, song: None, phase: 0.0, flip: None, flip_lp: Default::default() }
+        Synth { sr, clock: 0.0, t: 0.0, rng: 0x1234_5678, lp: Default::default(), wave_start: 0.0, wave_len: 8.0, next_song: 2.0, song: None, phase: 0.0, flip: None }
     }
 
     fn rnd(&mut self) -> f32 {
@@ -146,7 +148,8 @@ impl Synth {
 
     /// Next stereo sample for `scene` (an `Ambience` code).
     pub(crate) fn next(&mut self, scene: u8) -> (f32, f32) {
-        self.t += 1.0 / self.sr;
+        self.clock += 1.0 / self.sr as f64;
+        self.t = self.clock as f32;
         let (t, sr) = (self.t, self.sr);
         let fade_in = (t / 2.0).min(1.0);
         let n = self.noise();
@@ -188,26 +191,22 @@ impl Synth {
 
     /// Start a page turn. One just begun goes on, so dragging the page slider rustles instead of buzzing.
     pub(crate) fn flip(&mut self) {
-        if self.flip.is_none_or(|(start, _)| self.t - start > 0.15) {
-            self.flip = Some((self.t, 0.85 + 0.3 * self.rnd()));
+        if self.flip.is_none_or(|(at, _)| at > 0.15 * FLIP_RATE) {
+            self.flip = Some((0.0, 0.94 + 0.12 * self.rnd()));
         }
     }
 
-    /// Paper: a hiss that swells and brightens as the leaf lifts, crackling, then a soft slap as it lands.
+    /// The recording, played at the turn's pitch.
     fn page_turn(&mut self) -> f32 {
-        let Some((start, pitch)) = self.flip else { return 0.0 };
-        let x = (self.t - start) / FLIP_LEN;
-        if x >= 1.0 {
+        let Some((at, pitch)) = self.flip else { return 0.0 };
+        let i = at as usize;
+        let sample = |i: usize| FLIP.get(2 * i..2 * i + 2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0);
+        let (Some(a), Some(b)) = (sample(i), sample(i + 1)) else {
             self.flip = None;
             return 0.0;
-        }
-        let n = self.noise();
-        let arc = (x * std::f32::consts::PI).sin();
-        let hiss = self.flip_lp[0].run(n, (1800.0 + 4200.0 * arc) * pitch, self.sr);
-        let paper = hiss - self.flip_lp[1].run(hiss, 700.0 * pitch, self.sr);
-        let crackle = 0.65 + 0.35 * (x * 61.0 * pitch).sin() * (x * 23.0).sin();
-        let slap = (-((x - 0.78) / 0.05).powi(2)).exp();
-        paper * (0.5 * arc * arc * crackle + 0.6 * slap) * 0.8
+        };
+        self.flip = Some((at + FLIP_RATE / self.sr * pitch, pitch));
+        a + (b - a) * at.fract()
     }
 
     /// Birdsong: every `min`..`min + spread` seconds a few quick chirps, each a short pitch sweep.
@@ -270,13 +269,24 @@ mod tests {
     }
 
     #[test]
+    fn time_goes_on_after_an_hour() {
+        let mut s = Synth::new(48000.0);
+        s.clock = 3600.0;
+        for _ in 0..48000 {
+            s.next(Ambience::Beach as u8);
+        }
+        assert!((s.t - 3601.0).abs() < 0.01, "{}", s.t);
+    }
+
+    #[test]
     fn a_page_turn_is_short_and_audible() {
         let mut s = Synth::new(44100.0);
         for _ in 0..20 {
             s.flip();
-            let peak = (0..22050).map(|_| s.next(Ambience::Off as u8).0.abs()).fold(0.0, f32::max);
+            let out: Vec<f32> = (0..30000).map(|_| s.next(Ambience::Off as u8).0).collect();
+            let peak = out.iter().fold(0.0, |p: f32, v| p.max(v.abs()));
             assert!((0.05..=0.9).contains(&peak), "peak {peak}");
-            assert!(s.flip.is_none(), "over within half a second");
+            assert!(s.flip.is_none(), "over within 0.7 seconds");
             assert_eq!(s.next(Ambience::Off as u8), (0.0, 0.0));
         }
     }
