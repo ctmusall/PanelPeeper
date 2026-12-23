@@ -732,7 +732,7 @@ impl App {
         if missing.is_empty() {
             self.status = format!("Nothing to download for {}.", s.title);
         }
-        for issue in missing.iter().rev() {
+        for issue in &missing {
             self.queue_download(&s, issue);
         }
         if !missing.is_empty() {
@@ -741,7 +741,7 @@ impl App {
     }
 
     /// The post page: laid out like the tracker Series page. A header (cover, source and date, how many are on
-    /// device, Download, Pull, the rest behind "…"), then one row per issue, then the post's description.
+    /// device, Download, Pull, the rest behind "…"), then the post's description and one row per issue.
     pub fn series_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut pull = false;
@@ -790,9 +790,8 @@ impl App {
                     ui.label([source, series.publisher.as_str(), when].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
                     widgets::meter(ui, on_device, series.issues.len(), ui.available_width().min(260.0));
                     ui.horizontal_wrapped(|ui| {
-                        // Oldest first, so they land in reading order.
                         if !missing.is_empty() && widgets::primary(ui, &format!("Download {} not downloaded", missing.len())).clicked() {
-                            queue.extend(missing.iter().rev().cloned());
+                            queue.extend(missing.iter().cloned());
                         }
                         if resolving {
                             ui.add_enabled(false, egui::Button::new("Pull"));

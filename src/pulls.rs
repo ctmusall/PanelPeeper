@@ -397,7 +397,7 @@ impl App {
                     for line in &d.credits {
                         let (role, names) = line.split_once(": ").unwrap_or((line, ""));
                         ui.strong(role);
-                        ui.label(names);
+                        ui.add(egui::Label::new(names).wrap());
                         ui.end_row();
                     }
                     if d.pages > 0 {
@@ -1400,10 +1400,11 @@ impl App {
             });
         });
 
-        // The selected issue: a panel on the right on wide windows, a page on phones. The panel is always there
+        // The selected issue: a panel on the right on wide windows, a page on narrower ones. The panel is always there
         // (empty when closed): one that comes and goes shifts the automatic ids after it.
         let sel = self.pulls.selected_issue.and_then(|s| issues.iter().find(|i| i.id == s).cloned());
-        let compact = crate::compact(&ctx);
+        // Also a page where the panel would leave the issue list too narrow to read.
+        let compact = crate::compact(&ctx) || ui.available_width() < 700.0;
         if let Some(sel) = sel.as_ref().filter(|_| compact) {
             let page = crate::sortbar::page(&ctx, egui::Id::NULL.with(("issue_page", sel.id)), &sel.label(), |ui| {
                 self.issue_panel(ui, sel, &statuses[&sel.id], wanted.contains(&sel.id), &lists, &mut acts);
@@ -1418,14 +1419,9 @@ impl App {
         panel.show(ui, |ui| {
             if let Some(sel) = sel.as_ref().filter(|_| wide_open) {
                 egui::ScrollArea::vertical().id_salt(("issue_panel", sel.id)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(sel.label()).strong().size(theme::TITLE));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Close").clicked() {
-                                acts.push(Act::SelectIssue(None));
-                            }
-                        });
-                    });
+                    if issue_head(ui, &sel.label()) {
+                        acts.push(Act::SelectIssue(None));
+                    }
                     self.issue_panel(ui, sel, &statuses[&sel.id], wanted.contains(&sel.id), &lists, &mut acts);
                 });
             }
@@ -1872,9 +1868,35 @@ impl App {
     }
 }
 
+/// The issue panel's first row: the title, wrapped beside Close. True when Close is clicked.
+fn issue_head(ui: &mut egui::Ui, title: &str) -> bool {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        let close = ui.button("Close").clicked();
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(title).strong().size(theme::TITLE)).wrap());
+        });
+        close
+    })
+    .inner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_title_fits_the_issue_panel() {
+        let ctx = egui::Context::default();
+        let mut wide = 0.0;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui_with_layout(vec2(316.0, 600.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                issue_head(ui, "Teenage Mutant Ninja Turtles: Saturday Morning Adventures Continued #12");
+                wide = ui.min_rect().width();
+            });
+        });
+        out.textures_delta.clear();
+        assert!(wide <= 316.0, "{wide} points wide");
+    }
 
     #[test]
     fn found_issues_say_where_they_are() {

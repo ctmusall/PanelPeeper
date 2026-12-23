@@ -66,7 +66,6 @@ impl Source for WeebCentral {
         info.url = url.to_string();
         info.issues = chapter_list(id)?
             .into_iter()
-            .rev() // newest first, as the site lists them
             .map(|c| Issue { url: format!("weebcentral:{}", c.id), id: c.id, title: c.label, number: c.number, ..Default::default() })
             .collect();
         Ok(info)
@@ -357,9 +356,9 @@ mod live {
         let latest = WeebCentral.latest(1, 10, ListSort::Newest).unwrap();
         println!("latest: {} items, first {:?}", latest.items.len(), latest.items.first().map(|l| &l.title));
         let gzp = WeebCentral.series("https://weebcentral.com/series/01KQCMCQF106DHTYB86W91PG4Z/girls-zombie-party").unwrap();
-        println!("girls zombie party: {} chapters, newest {:?}", gzp.issues.len(), gzp.issues.first().map(|i| &i.title));
+        println!("girls zombie party: {} chapters, newest {:?}", gzp.issues.len(), gzp.issues.last().map(|i| &i.title));
         let hits = WeebCentral.search("frieren", 1, 10, ListSort::Relevance).unwrap();
         let s = WeebCentral.series(&hits.items[0].url).unwrap();
-        println!("{}: {} chapters, newest {:?}, cover {}", s.title, s.issues.len(), s.issues.first().map(|i| &i.title), !s.cover.is_empty());
+        println!("{}: {} chapters, newest {:?}, cover {}", s.title, s.issues.len(), s.issues.last().map(|i| &i.title), !s.cover.is_empty());
     }
 }
