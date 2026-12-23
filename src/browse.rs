@@ -132,6 +132,23 @@ impl BrowseState {
         true
     }
 
+    /// Back to how it was before any search. False when that needs the latest comics loaded again.
+    fn clear_search(&mut self) -> bool {
+        if self.leave_series() && self.active_query.is_none() {
+            self.query.clear();
+            return true;
+        }
+        self.query.clear();
+        self.active_query = None;
+        self.series_search = false;
+        self.clear_tracker();
+        self.page = 1;
+        if self.sort == ListSort::Relevance {
+            self.sort = ListSort::Newest;
+        }
+        false
+    }
+
     fn filtered(&self) -> bool {
         parse_year(&self.year_from) != 0 || parse_year(&self.year_to) != 0 || !self.publisher.is_empty()
     }
@@ -343,6 +360,7 @@ impl App {
         let series_source = manga || self.browse.source().id() == "metron";
         egui::Panel::top("browse_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let mut go_home = false;
+            let mut clear = false;
             let spec = crate::sortbar::BarSpec { search: true, sheet: true, back: self.browse.saved.is_some().then_some("Discover") };
             let bar = crate::sortbar::app_bar(ui, "browse_tools", spec, |ui, part| {
                 let searching = self.browse.active_query.is_some();
@@ -354,7 +372,8 @@ impl App {
                         if !crate::sortbar::in_narrow_bar(ui) {
                             self.source_picker(ui, &ctx);
                         }
-                        let edit = crate::sortbar::search_field(ui, &mut self.browse.query, "Search comics…", 240.0, 40.0);
+                        let (edit, cleared) = crate::sortbar::search_field(ui, &mut self.browse.query, "Search comics…", 240.0, 40.0);
+                        clear |= cleared && searching;
                         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         go_home |= edit.has_focus() && searching && ui.input(|i| i.key_pressed(egui::Key::Escape));
                         if ui.button(if crate::sortbar::in_narrow_bar(ui) { "🔍" } else { "Search" }).clicked() || enter {
@@ -377,14 +396,14 @@ impl App {
                     crate::sortbar::Part::More => {
                         crate::sortbar::group(ui, "Discover", |ui| {
                             if searching && ui.button("Clear search").clicked() {
-                                go_home = true;
+                                clear = true;
                             }
                             if ui
                                 .selectable_label(!searching, "Home")
                                 .on_hover_text("Latest comics, no search")
                                 .clicked()
                             {
-                                go_home = true;
+                                clear = true;
                             }
                             if !series_source {
                                 ui.horizontal(|ui| {
@@ -471,13 +490,13 @@ impl App {
                     _ => {}
                 }
             });
-            go_home |= bar.back || (bar.search_closed && self.browse.active_query.is_some());
-            if go_home && !self.browse.leave_series() {
+            if bar.search_closed {
                 self.browse.query.clear();
-                self.browse.active_query = None;
-                self.browse.series_search = false;
-                self.browse.clear_tracker();
-                self.browse.page = 1;
+                clear |= self.browse.active_query.is_some();
+            }
+            // Back goes one step, from a series' posts to the results; clearing goes all the way.
+            clear |= (go_home || bar.back) && !self.browse.leave_series();
+            if clear && !self.browse.clear_search() {
                 self.browse.load(&self.tx, &ctx);
             }
         });
@@ -1045,6 +1064,15 @@ mod tests {
         b.on_listing(6, Err("late".into()));
         assert_eq!(b.listing.as_ref().unwrap().as_ref().unwrap().items.len(), 1, "a late reply is dropped");
         assert!(!b.to_top && !b.leave_series());
+
+        // Clearing the search from a series opened on the home page restores that page; from a search, it reloads.
+        let mut b = BrowseState { page: 2, listing: listing(), ..Default::default() };
+        b.enter_series("Saga".into());
+        assert!(b.clear_search() && b.listing.is_some() && b.page == 2);
+        let mut b = BrowseState { page: 2, listing: listing(), query: "saga".into(), active_query: Some("saga".into()), sort: ListSort::Relevance, ..Default::default() };
+        b.enter_series("Saga".into());
+        assert!(!b.clear_search());
+        assert_eq!((b.query.as_str(), &b.active_query, b.sort == ListSort::Newest, b.series_search, b.page), ("", &None, true, false, 1));
 
         // Results about to be replaced are not worth going back to.
         let mut b = BrowseState { page: 1, loading: true, listing: listing(), ..Default::default() };

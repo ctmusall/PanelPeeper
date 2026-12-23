@@ -27,12 +27,16 @@ pub fn dir_toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> b
 pub fn filter_box(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
     let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(180.0));
     crate::widgets::typed(&r, text);
-    let mut changed = r.changed();
-    if !text.is_empty() && ui.small_button("Clear").clicked() {
+    r.changed() | clear_button(ui, text)
+}
+
+/// × beside a search box with something in it: empties it. True when clicked.
+pub fn clear_button(ui: &mut egui::Ui, text: &mut String) -> bool {
+    let clicked = !text.is_empty() && ui.button("×").on_hover_text("Clear search").clicked();
+    if clicked {
         text.clear();
-        changed = true;
     }
-    changed
+    clicked
 }
 
 /// Card fill: one step up from the window background, so grouped content reads as a surface.
@@ -337,15 +341,17 @@ pub fn page<R>(ctx: &egui::Context, id: egui::Id, title: &str, body: impl FnOnce
 }
 
 /// A view's search box: `wide` points wide on wide windows, the rest of the row on phones (keeping `keep` points
-/// for buttons after it). Takes the keyboard focus when the phone app bar has just opened it.
-pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, wide: f32, keep: f32) -> egui::Response {
+/// for buttons after it), and its × on wide windows (the phone bar has its own). Takes the keyboard focus when the
+/// phone app bar has just opened it. Returns the box, and whether × was clicked.
+pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, wide: f32, keep: f32) -> (egui::Response, bool) {
     let w = if in_narrow_bar(ui) { (ui.available_width() - keep).max(80.0) } else { wide };
     let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(w));
     crate::widgets::typed(&r, text);
     if ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::NULL.with("focus_search"))).unwrap_or(false) {
         r.request_focus();
     }
-    r
+    let cleared = !in_narrow_bar(ui) && clear_button(ui, text);
+    (r, cleared)
 }
 
 /// Less-used actions: a "…" menu on phones, plain buttons in the strip on wide windows.
@@ -461,6 +467,37 @@ mod tests {
         assert!(!run(1.2, false), "still sliding");
         assert!(run(1.4, false), "gone");
         assert!(!run(1.5, false), "opens again");
+    }
+
+    /// × shows beside a search box with text in it, and empties it.
+    #[test]
+    fn the_x_clears_a_search() {
+        let ctx = egui::Context::default();
+        let mut text = "batman".to_string();
+        // One frame of the bar on a wide window: where the box ends, and whether × was clicked.
+        let run = |text: &mut String, events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+            let mut got = (egui::Pos2::ZERO, false, 0.0);
+            ctx.run_ui(input, |ui| {
+                app_bar(ui, "bar", BarSpec { search: true, ..Default::default() }, |ui, part| {
+                    if part == Part::Search {
+                        let (r, cleared) = search_field(ui, text, "Search", 240.0, 0.0);
+                        got = (r.rect.right_center() + egui::vec2(ui.spacing().item_spacing.x + 8.0, 0.0), cleared, ui.cursor().left());
+                    }
+                });
+            })
+            .textures_delta
+            .clear();
+            got
+        };
+        run(&mut text, vec![]);
+        let (pos, cleared, with_x) = run(&mut text, vec![]);
+        assert!(!cleared && text == "batman");
+        let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+        let click = [true, false].map(|pressed| egui::Event::PointerButton { pos, button, pressed, modifiers });
+        let events = [egui::Event::PointerMoved(pos)].into_iter().chain(click).collect();
+        assert!(run(&mut text, events).1 && text.is_empty(), "cleared");
+        assert!(run(&mut text, vec![]).2 < with_x, "no × without text");
     }
 
     #[test]

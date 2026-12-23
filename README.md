@@ -14,11 +14,12 @@ A comic book reader and library manager for Windows, Linux, Android and iOS, wri
 - Reading bars hide while you read: tap the centre, press Esc or right-click to show them. The top bar has back, the title, "Page n of m", Panel by panel and the options; the bottom bar has the page slider and the previous and next issue.
 - After the last page, an end-of-issue card offers Mark read, the next issue and Back to series
 - The reader's options and Settings > Reader are the same controls
+- Paper sound on every page turn (Page sound in the reader's options)
 - Reading spot: optional light over the pages (Beach: sun and passing clouds; Meadow: shade with swaying sun spots; Woods: golden light and sun shafts) with optional ambient sound synthesized live (surf, wind, rustling leaves, birds)
 - Keyboard: arrows, PgUp/PgDn, Space, Home/End, F11 for fullscreen, Esc to go back
 
 **Navigation**
-- Four destinations: Library, Discover, Pulls and More (Settings, Full screen, About with the version), as a side rail on wide windows and a tab bar on phones
+- Four destinations: Library, Discover, Pulls and More (Settings, Storage, Full screen, About with the version), as a side rail on wide windows and a tab bar on phones
 - Every screen has the same app bar: back, title, search, options and the Activity button
 - Activity lists every download and network copy with progress, Cancel, Retry, Import file… and Read. The queue is saved, so a restart resumes it.
 - One status per issue everywhere: On device, On network, Queued, Downloading, Failed, Not downloaded or Upcoming, with one state button (Read, Download, Cancel, Retry, Want)
@@ -33,6 +34,7 @@ A comic book reader and library manager for Windows, Linux, Android and iOS, wri
 - Filter by Unread / Reading / Read and On device / On network, search, and sort by series, title, date added, last read, progress, year or publisher
 - View by Series, Writers, Artists, Publishers, Genres, Years or as a flat issue grid
 - Covers everywhere, star ratings, notes, and creator credits for comics linked to Metron
+- Storage page (More > Storage): how much each series and issue takes up, largest first, with Delete for an issue, a series or everything read, and Clear cache
 - Everything works offline
 
 **Discover and download**

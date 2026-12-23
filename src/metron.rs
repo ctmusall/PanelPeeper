@@ -150,7 +150,10 @@ fn get_json(token: &str, url: &str) -> Result<Value, String> {
             .bearer_auth(token.trim())
             .timeout(Duration::from_secs(30))
             .send()
-            .map_err(|e| format!("Metron: {e}"))?;
+            .map_err(|e| {
+                // Without the address: its escaped series name reads as if the name were the problem.
+                if e.is_connect() || e.is_timeout() { "Can't reach Metron right now. Try again later.".to_string() } else { format!("Metron: {}", e.without_url()) }
+            })?;
         let status = resp.status().as_u16();
         // Burst window nearly used up: wait for its reset before the next call.
         *next = match (header_i64(&resp, "X-RateLimit-Burst-Remaining"), header_i64(&resp, "X-RateLimit-Burst-Reset")) {

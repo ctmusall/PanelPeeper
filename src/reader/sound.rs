@@ -1,17 +1,24 @@
-//! Ambient sound for the reading spot, synthesized live (no audio files): surf for the beach,
+//! Reader sound, synthesized live (no audio files): the page turn, and ambient sound for the reading spot: surf for the beach,
 //! wind and birdsong for the meadow, wind through trees, rustling leaves and birds for the woods.
 
 use super::ambient::Ambience;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// Playing output stream; dropping it stops the sound.
 pub struct Player {
-    _stream: cpal::Stream,
-    scene: Arc<AtomicU8>,
+    stream: cpal::Stream,
+    running: bool,
+    shared: Arc<Shared>,
+}
+
+/// What the audio thread plays: the scene (an `Ambience` code), and a page turn each time `flips` changes.
+struct Shared {
+    scene: AtomicU8,
+    flips: AtomicU32,
 }
 
 fn code(a: Ambience) -> u8 {
@@ -19,33 +26,54 @@ fn code(a: Ambience) -> u8 {
 }
 
 impl Player {
+    /// Open the output; it is silent until [`Player::run`].
     pub fn start(scene: Ambience) -> Result<Player, String> {
         let device = cpal::default_host().default_output_device().ok_or("no audio output device")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
-        let shared = Arc::new(AtomicU8::new(code(scene)));
+        let shared = Arc::new(Shared { scene: AtomicU8::new(code(scene)), flips: AtomicU32::new(0) });
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => build::<f32>(&device, config.into(), shared.clone()),
             cpal::SampleFormat::I16 => build::<i16>(&device, config.into(), shared.clone()),
             cpal::SampleFormat::U16 => build::<u16>(&device, config.into(), shared.clone()),
             f => Err(format!("unsupported sample format {f}")),
         }?;
-        stream.play().map_err(|e| e.to_string())?;
-        Ok(Player { _stream: stream, scene: shared })
+        Ok(Player { stream, running: false, shared })
+    }
+
+    /// Start or pause the output.
+    pub fn run(&mut self, on: bool) {
+        if on != self.running {
+            self.running = on;
+            if let Err(e) = if on { self.stream.play() } else { self.stream.pause() } {
+                eprintln!("reader sound: {e}");
+            }
+        }
+    }
+
+    pub fn flip(&mut self) {
+        self.shared.flips.fetch_add(1, Ordering::Relaxed);
+        self.run(true);
     }
 
     pub fn set_scene(&self, scene: Ambience) {
-        self.scene.store(code(scene), Ordering::Relaxed);
+        self.shared.scene.store(code(scene), Ordering::Relaxed);
     }
 }
 
-fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::StreamConfig, scene: Arc<AtomicU8>) -> Result<cpal::Stream, String> {
+fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::StreamConfig, shared: Arc<Shared>) -> Result<cpal::Stream, String> {
     let channels = config.channels as usize;
     let mut synth = Synth::new(config.sample_rate as f32);
+    let mut flips = 0;
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                let scene = scene.load(Ordering::Relaxed);
+                let scene = shared.scene.load(Ordering::Relaxed);
+                let turned = shared.flips.load(Ordering::Relaxed);
+                if turned != flips {
+                    flips = turned;
+                    synth.flip();
+                }
                 for frame in data.chunks_mut(channels) {
                     let (l, r) = synth.next(scene);
                     for (c, out) in frame.iter_mut().enumerate() {
@@ -53,7 +81,7 @@ fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::
                     }
                 }
             },
-            |e| eprintln!("ambient sound: {e}"),
+            |e| eprintln!("reader sound: {e}"),
             None,
         )
         .map_err(|e| e.to_string())
@@ -92,11 +120,17 @@ pub(crate) struct Synth {
     next_song: f32,
     song: Option<Song>,
     phase: f32,
+    /// A page turn in progress: when it started, and its pitch (each one a little different).
+    flip: Option<(f32, f32)>,
+    flip_lp: [Lp; 2],
 }
+
+/// Seconds a page turn sounds.
+const FLIP_LEN: f32 = 0.4;
 
 impl Synth {
     pub(crate) fn new(sr: f32) -> Synth {
-        Synth { sr, t: 0.0, rng: 0x1234_5678, lp: Default::default(), wave_start: 0.0, wave_len: 8.0, next_song: 2.0, song: None, phase: 0.0 }
+        Synth { sr, t: 0.0, rng: 0x1234_5678, lp: Default::default(), wave_start: 0.0, wave_len: 8.0, next_song: 2.0, song: None, phase: 0.0, flip: None, flip_lp: Default::default() }
     }
 
     fn rnd(&mut self) -> f32 {
@@ -148,7 +182,32 @@ impl Synth {
             l += bl;
             r += br;
         }
-        (l * 0.4 * fade_in, r * 0.4 * fade_in)
+        let page = self.page_turn();
+        (l * 0.4 * fade_in + page, r * 0.4 * fade_in + page)
+    }
+
+    /// Start a page turn. One just begun goes on, so dragging the page slider rustles instead of buzzing.
+    pub(crate) fn flip(&mut self) {
+        if self.flip.is_none_or(|(start, _)| self.t - start > 0.15) {
+            self.flip = Some((self.t, 0.85 + 0.3 * self.rnd()));
+        }
+    }
+
+    /// Paper: a hiss that swells and brightens as the leaf lifts, crackling, then a soft slap as it lands.
+    fn page_turn(&mut self) -> f32 {
+        let Some((start, pitch)) = self.flip else { return 0.0 };
+        let x = (self.t - start) / FLIP_LEN;
+        if x >= 1.0 {
+            self.flip = None;
+            return 0.0;
+        }
+        let n = self.noise();
+        let arc = (x * std::f32::consts::PI).sin();
+        let hiss = self.flip_lp[0].run(n, (1800.0 + 4200.0 * arc) * pitch, self.sr);
+        let paper = hiss - self.flip_lp[1].run(hiss, 700.0 * pitch, self.sr);
+        let crackle = 0.65 + 0.35 * (x * 61.0 * pitch).sin() * (x * 23.0).sin();
+        let slap = (-((x - 0.78) / 0.05).powi(2)).exp();
+        paper * (0.5 * arc * arc * crackle + 0.6 * slap) * 0.8
     }
 
     /// Birdsong: every `min`..`min + spread` seconds a few quick chirps, each a short pitch sweep.
@@ -208,5 +267,17 @@ mod tests {
             s.next(Ambience::Meadow as u8);
         });
         assert!(s.next_song > 2.0, "a bird sang");
+    }
+
+    #[test]
+    fn a_page_turn_is_short_and_audible() {
+        let mut s = Synth::new(44100.0);
+        for _ in 0..20 {
+            s.flip();
+            let peak = (0..22050).map(|_| s.next(Ambience::Off as u8).0.abs()).fold(0.0, f32::max);
+            assert!((0.05..=0.9).contains(&peak), "peak {peak}");
+            assert!(s.flip.is_none(), "over within half a second");
+            assert_eq!(s.next(Ambience::Off as u8), (0.0, 0.0));
+        }
     }
 }

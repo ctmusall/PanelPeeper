@@ -208,6 +208,22 @@ impl Db {
         let _ = self.0.execute("INSERT OR REPLACE INTO pull_attempts(issue_id, last_try) VALUES (?, ?)", params![issue_id, now()]);
     }
 
+    /// A comic's file was deleted: auto-download leaves its tracker issue alone (until it is wanted again), and an issue
+    /// that was read stays read.
+    pub fn forget_file(&self, c: &super::Comic) {
+        let by_number = || self.series_issues(c.series_metron_id?).into_iter().find(|i| !i.number.is_empty() && i.number == c.number).map(|i| i.id);
+        let Some(id) = c.metron_issue_id.or_else(by_number) else { return };
+        let _ = self.0.execute("INSERT OR REPLACE INTO pull_attempts(issue_id, last_try) VALUES (?, ?)", params![id, i64::MAX]);
+        if c.read {
+            self.set_mark("issue", id, &Mark { read: true, ..self.mark("issue", id) });
+        }
+    }
+
+    /// Let auto-download try an issue again.
+    pub fn clear_attempt(&self, issue_id: i64) {
+        let _ = self.0.execute("DELETE FROM pull_attempts WHERE issue_id=?", [issue_id]);
+    }
+
     // ---- marks (rating / note / want) ---------------------------------------------------
 
     pub fn mark(&self, kind: &str, reference: i64) -> Mark {
@@ -402,6 +418,21 @@ mod tests {
         db.cache_issue_detail(&d);
         assert_eq!(db.issue_detail(9), Some(d));
         assert_eq!(db.issue_detail(10), None);
+    }
+
+    #[test]
+    fn deleted_files_are_not_downloaded_again() {
+        let db = Db::memory().unwrap();
+        db.cache_issues(&[issue(1, 7, "1", "2026-11-25"), issue(2, 7, "2", "2026-11-25"), issue(3, 7, "3", "2026-11-25")]);
+        db.set_pull(7, true);
+        let ids = |db: &Db| db.auto_candidates("2026-11-20", "2026-12-01", i64::MAX - 1).iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(&db), [1, 2, 3]);
+        db.forget_file(&crate::db::Comic { metron_issue_id: Some(1), read: true, ..Default::default() });
+        db.forget_file(&crate::db::Comic { series_metron_id: Some(7), number: "2".into(), ..Default::default() });
+        assert_eq!(ids(&db), [3], "linked by issue, and by series and number");
+        assert_eq!(db.marked_issues(), [(1, true)], "only the read one stays read");
+        db.clear_attempt(1);
+        assert_eq!(ids(&db), [1, 3]);
     }
 
     #[test]

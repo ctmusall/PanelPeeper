@@ -740,7 +740,7 @@ impl App {
         widgets::paint_cover(&ui.painter_at(rect), rect, tex.as_ref());
     }
 
-    fn cover(
+    pub(crate) fn cover(
         &mut self,
         ctx: &egui::Context,
         id: i64,
@@ -1127,23 +1127,17 @@ impl App {
             widgets::Confirm::Waiting => None,
         };
         if let Some(delete_file) = choice {
-            let p = std::path::Path::new(&c.path);
             if delete_file {
-                let res = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
-                if let Err(e) = res {
-                    self.status = format!("Could not delete {}: {e}", c.path);
+                self.delete_comic(c);
+            } else {
+                if std::path::Path::new(&c.path).starts_with(&self.lib_dir) {
+                    // Kept on disk: the background scan would add it straight back.
+                    self.db.ignore_path(&c.path);
                 }
-            } else if p.starts_with(&self.lib_dir) {
-                // Kept on disk: the background scan would add it straight back.
-                self.db.ignore_path(&c.path);
+                self.drop_comic(c.id);
             }
-            let id = c.id;
-            self.db.remove_comic(id);
-            let _ = std::fs::remove_file(app_dir().join("covers").join(format!("{id}.jpg")));
-            self.covers.remove(&id);
             self.lib.confirm_remove = None;
             self.view = View::Library;
-            self.comics_dirty = true;
         }
     }
 }

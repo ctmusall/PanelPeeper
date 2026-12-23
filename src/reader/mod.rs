@@ -37,11 +37,13 @@ pub struct ReaderSettings {
     pub ambience: Ambience,
     /// Ambient sound for the light's scene.
     pub sound: bool,
+    /// Paper sound on every page turn.
+    pub page_sound: bool,
 }
 
 impl ReaderSettings {
     pub fn encode(&self) -> String {
-        format!("{:?},{},{:?},{},{:?},{}", self.mode, self.rtl, self.anim, self.shadow, self.ambience, self.sound)
+        format!("{:?},{},{:?},{},{:?},{},{}", self.mode, self.rtl, self.anim, self.shadow, self.ambience, self.sound, self.page_sound)
     }
     pub fn decode(s: &str) -> ReaderSettings {
         let mut it = s.split(',');
@@ -64,7 +66,8 @@ impl ReaderSettings {
             _ => Ambience::Off,
         };
         let sound = it.next() == Some("true");
-        ReaderSettings { mode, rtl, anim, shadow, ambience, sound }
+        let page_sound = it.next() != Some("false");
+        ReaderSettings { mode, rtl, anim, shadow, ambience, sound, page_sound }
     }
 }
 
@@ -127,6 +130,7 @@ pub fn options_ui(ui: &mut egui::Ui, s: &mut ReaderSettings, fit_width: Option<&
         ui.label("Page turn");
         seg(ui, &mut s.anim, &[(Anim::Curl, "Curl", ""), (Anim::Slide, "Slide", ""), (Anim::None, "None", "")]);
         ui.end_row();
+        switch_row(ui, "Page sound", &mut s.page_sound, "Paper sound when a page turns");
         switch_row(ui, "Spine shadow", &mut s.shadow, "");
         ui.label("Light");
         ui.vertical(|ui| {
@@ -138,7 +142,7 @@ pub fn options_ui(ui: &mut egui::Ui, s: &mut ReaderSettings, fit_width: Option<&
         });
         ui.end_row();
         if s.ambience != Ambience::Off {
-            switch_row(ui, "Sound", &mut s.sound, "");
+            switch_row(ui, "Ambient sound", &mut s.sound, "");
         }
     });
 }
@@ -216,9 +220,12 @@ pub struct Reader {
     pages: usize,
     page: usize,
     pub settings: ReaderSettings,
-    /// Ambient sound while the reader is on screen; `sound_failed` stops retrying without a device.
+    /// Ambient and page-turn sound while the reader is on screen; `sound_failed` stops retrying without a device.
     sound: Option<sound::Player>,
     sound_failed: bool,
+    /// Page turns so far that make a sound, and until when the last one plays.
+    flips: u32,
+    flip_until: f64,
     loader: Loader,
     textures: HashMap<usize, TextureHandle>,
     /// Height each texture was requested at, so pages re-decode sharper when the window grows.
@@ -284,6 +291,8 @@ impl Reader {
             settings,
             sound: None,
             sound_failed: false,
+            flips: 0,
+            flip_until: 0.0,
             loader,
             textures: HashMap::new(),
             decoded_at: HashMap::new(),
@@ -431,25 +440,52 @@ impl Reader {
 
     // ---- sound ---------------------------------------------------------------------------
 
-    fn update_sound(&mut self) {
-        let scene = self.settings.ambience;
-        if !self.settings.sound || scene == Ambience::Off {
+    fn update_sound(&mut self, now: f64, ctx: &egui::Context) {
+        let scene = if self.settings.sound { self.settings.ambience } else { Ambience::Off };
+        if scene == Ambience::Off && !self.settings.page_sound {
             self.sound = None;
             self.sound_failed = false;
-        } else if let Some(p) = &self.sound {
+        } else if let Some(p) = &mut self.sound {
             p.set_scene(scene);
+            // Without ambient sound the output only runs while a page turns.
+            let flipping = now < self.flip_until;
+            p.run(scene != Ambience::Off || flipping);
+            if flipping {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.flip_until - now));
+            }
         } else if !self.sound_failed {
             match sound::Player::start(scene) {
                 Ok(p) => self.sound = Some(p),
                 Err(e) => {
-                    eprintln!("ambient sound: {e}");
+                    eprintln!("reader sound: {e}");
                     self.sound_failed = true;
                 }
             }
         }
     }
 
-    /// Stop the ambient sound while the reader is off screen; it resumes on the next frame shown.
+    /// The sound of a page turning.
+    fn flip(&mut self, now: f64) {
+        if !self.settings.page_sound {
+            return;
+        }
+        self.flips += 1;
+        self.flip_until = now + 1.0;
+        if let Some(p) = &mut self.sound {
+            p.flip();
+        }
+    }
+
+    /// Jump to page `p` without the turn animation.
+    fn jump(&mut self, p: usize, now: f64) {
+        let from = self.page;
+        self.set_page(p);
+        if self.page != from {
+            self.flip(now);
+        }
+    }
+
+    /// Stop the sound while the reader is off screen; it resumes on the next frame shown.
     pub fn pause_sound(&mut self) {
         self.sound = None;
     }
@@ -494,6 +530,7 @@ impl Reader {
             self.end |= forward;
             return;
         };
+        self.flip(now);
         let fold_left = forward;
         if self.curl_ok(fold_left) {
             let leaf = self.leaf_rect(avail);
@@ -521,6 +558,9 @@ impl Reader {
         let to = if turn.fold_left == complete { vec2(-w, turn.corner.y) } else { turn.corner };
         let frac = (turn.pointer - to).length() / (2.0 * w);
         turn.anim = Some(TurnAnim { t0: now, dur: (TURN_SECS * frac).max(0.12), from: turn.pointer, to, complete, lift: false });
+        if complete {
+            self.flip(now);
+        }
     }
 
     fn step_animations(&mut self, now: f64, ctx: &egui::Context) {
@@ -603,7 +643,7 @@ impl Reader {
             self.decode_h = wanted;
         }
         self.pump(&ctx);
-        self.update_sound();
+        self.update_sound(now, &ctx);
         self.step_animations(now, &ctx);
 
         let avail = ui.max_rect();
@@ -766,10 +806,10 @@ impl Reader {
             self.turn(false, now, avail);
         }
         if home {
-            self.set_page(0);
+            self.jump(0, now);
         }
         if end {
-            self.set_page(self.pages.saturating_sub(1));
+            self.jump(self.pages.saturating_sub(1), now);
         }
         if back && free {
             self.events.push(ReaderEvent::Close);
@@ -1003,7 +1043,7 @@ impl Reader {
                             let mut p = self.page + 1;
                             ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(60.0);
                             if ui.add(egui::Slider::new(&mut p, if rtl { self.pages.max(1)..=1 } else { 1..=self.pages.max(1) }).show_value(false)).changed() {
-                                self.set_page(p - 1);
+                                self.jump(p - 1, ctx.input(|i| i.time));
                             }
                         });
                     });
@@ -1048,9 +1088,9 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = ReaderSettings { mode: Mode::DualCover, rtl: true, anim: Anim::Slide, shadow: false, ambience: Ambience::Woods, sound: true };
+        let s = ReaderSettings { mode: Mode::DualCover, rtl: true, anim: Anim::Slide, shadow: false, ambience: Ambience::Woods, sound: true, page_sound: false };
         let d = ReaderSettings::decode(&s.encode());
-        assert_eq!((d.mode, d.rtl, d.anim, d.shadow, d.ambience, d.sound), (s.mode, s.rtl, s.anim, s.shadow, s.ambience, s.sound));
+        assert_eq!((d.mode, d.rtl, d.anim, d.shadow, d.ambience, d.sound, d.page_sound), (s.mode, s.rtl, s.anim, s.shadow, s.ambience, s.sound, s.page_sound));
         assert!(ReaderSettings::decode("Dual,true,Curl").shadow, "older saved settings keep the shadow");
     }
 
@@ -1160,7 +1200,7 @@ mod tests {
             for rtl in [false, true] {
                 for anim in [Anim::None, Anim::Slide, Anim::Curl] {
                     let case = format!("{mode:?} {} {anim:?}", if rtl { "rtl" } else { "ltr" });
-                    let mut h = Harness::new(ReaderSettings { mode, rtl, anim, shadow: true, ambience: Ambience::Off, sound: false });
+                    let mut h = Harness::new(ReaderSettings { mode, rtl, anim, shadow: true, ambience: Ambience::Off, sound: false, page_sound: false });
                     let turns = |what: &str, h: &mut Harness, forward: &dyn Fn(&mut Harness), back: &dyn Fn(&mut Harness)| {
                         forward(h);
                         assert_eq!(h.r.page, next, "{case}: {what} forward");
@@ -1193,7 +1233,7 @@ mod tests {
     /// The bars' ⚙ opens the options over the bars without turning the page, again and again.
     #[test]
     fn options_cover_the_bars() {
-        let mut h = Harness::new(ReaderSettings { mode: Mode::Single, rtl: false, anim: Anim::None, shadow: true, ambience: Ambience::Off, sound: false });
+        let mut h = Harness::new(ReaderSettings { mode: Mode::Single, rtl: false, anim: Anim::None, shadow: true, ambience: Ambience::Off, sound: false, page_sound: false });
         h.r.hint = false;
         h.r.toolbar = true;
         h.idle(0.5);
@@ -1217,6 +1257,33 @@ mod tests {
             assert!(!h.r.sheet, "closes");
             h.r.toolbar = true;
             h.idle(0.5);
+        }
+    }
+
+    /// One sound per turn, whatever turns the page; none at the ends of the book or with the sound off.
+    #[test]
+    fn every_turn_makes_one_sound() {
+        for anim in [Anim::None, Anim::Slide, Anim::Curl] {
+            let mut h = Harness::new(ReaderSettings { mode: Mode::Single, rtl: false, anim, shadow: true, ambience: Ambience::Off, sound: false, page_sound: false });
+            h.key(Key::ArrowRight);
+            assert_eq!((h.r.page, h.r.flips), (1, 0), "{anim:?}: off");
+            h.r.sound_failed = true; // no audio device needed
+            h.r.settings.page_sound = true;
+            let mut turns = 0;
+            for (what, act, page) in [
+                ("key", &(|h: &mut Harness| h.key(Key::ArrowRight)) as &dyn Fn(&mut Harness), 2),
+                ("tap", &|h| h.tap(1100.0), 3),
+                ("swipe", &|h| h.swipe(1100.0, 100.0), 4),
+                ("back", &|h| h.key(Key::ArrowLeft), 3),
+                ("home", &|h| h.key(Key::Home), 0),
+            ] {
+                act(&mut h);
+                turns += 1;
+                assert_eq!((h.r.page, h.r.flips), (page, turns), "{anim:?}: {what}");
+            }
+            h.key(Key::ArrowLeft);
+            h.key(Key::Home);
+            assert_eq!(h.r.flips, turns, "{anim:?}: already at the start");
         }
     }
 

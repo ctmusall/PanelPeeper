@@ -318,6 +318,18 @@ fn week_label(start: Date) -> String {
     format!("{} {} – {} {}, {}", M[start.m as usize - 1], start.d, M[end.m as usize - 1], end.d, end.y)
 }
 
+impl PullsState {
+    /// The current tab's filter text.
+    fn tab_filter(&mut self) -> Option<&mut String> {
+        match self.tab {
+            Tab::Home => None,
+            Tab::Week => Some(&mut self.filter),
+            Tab::Pulls => Some(&mut self.pulls_filter),
+            Tab::Want => Some(&mut self.want_filter),
+        }
+    }
+}
+
 impl App {
     fn token(&self) -> String {
         self.metron_token.clone()
@@ -759,6 +771,9 @@ impl App {
                     let mut m = self.db.mark("issue", id);
                     m.want = on;
                     self.db.set_mark("issue", id, &m);
+                    if on {
+                        self.db.clear_attempt(id);
+                    }
                 }
                 Act::Download(is) => self.find_and_download(ctx, is, false),
                 Act::Cancel(id) => self.cancel_issue(id),
@@ -859,6 +874,14 @@ impl App {
                     }
                 }
                 crate::sortbar::Part::More => self.pulls_options(ui),
+                // The filter is set in the options: show here that one is on, and take it off.
+                crate::sortbar::Part::Actions => {
+                    if let Some(f) = self.pulls.tab_filter().filter(|f| !f.is_empty())
+                        && ui.button("× Clear search").on_hover_text(format!("Showing only \"{f}\"")).clicked()
+                    {
+                        f.clear();
+                    }
+                }
                 _ => {}
             });
             if compact {
@@ -1714,6 +1737,12 @@ impl App {
                 ui.selectable_value(&mut self.pulls.manga, true, "Manga");
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.pulls.search).desired_width(220.0));
                 crate::widgets::typed(&edit, &self.pulls.search);
+                if crate::sortbar::clear_button(ui, &mut self.pulls.search) {
+                    // A reply still on its way is dropped.
+                    self.pulls.search_req += 1;
+                    self.pulls.search_loading = false;
+                    self.pulls.search_results = None;
+                }
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("Search").clicked() || enter {
                     self.search_metron(ctx, self.pulls.search.clone());
@@ -1883,6 +1912,15 @@ fn issue_head(ui: &mut egui::Ui, title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GetComics writes "Series – Subtitle", Metron "Series: Subtitle".
+    #[test]
+    fn a_dash_matches_metrons_colon() {
+        let name = crate::sources::series_name("Biker Mice from Mars – Scorch #1 (2026)");
+        assert_eq!(subtitle(&name), Some("Scorch"));
+        let hits = [(MSeries { id: 1, name: "Biker Mice from Mars".into(), ..Default::default() }, String::new()), (MSeries { id: 2, name: "Biker Mice from Mars: Scorch".into(), year_began: 2026, ..Default::default() }, String::new())];
+        assert_eq!(pick_series(&hits, &name, Some(2026), Some(1.0), false).map(|s| s.id), Some(2));
+    }
 
     #[test]
     fn a_long_title_fits_the_issue_panel() {

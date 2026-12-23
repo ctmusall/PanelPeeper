@@ -16,6 +16,7 @@ mod remote;
 mod sortbar;
 mod sources;
 mod status;
+mod storage;
 mod theme;
 mod update;
 mod widgets;
@@ -170,6 +171,7 @@ enum View {
     LibrarySeries(i64),
     Reader,
     Settings,
+    Storage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,6 +230,8 @@ enum Msg {
     UpdateProgress(u64, u64),
     /// The update download downloaded, ready to install.
     UpdateReady(Result<PathBuf, String>),
+    /// The Storage page measured the files: (bytes per comic id, bytes of caches).
+    StorageMeasured(HashMap<i64, u64>, u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -358,6 +362,7 @@ pub struct App {
     matcher: status::Matcher,
     pulls: pulls::PullsState,
     lists: lists::ListsState,
+    storage: storage::StorageState,
     /// Activity lists oldest first.
     dl_oldest_first: bool,
 
@@ -435,6 +440,7 @@ impl App {
             matcher: Default::default(),
             pulls: Default::default(),
             lists: Default::default(),
+            storage: Default::default(),
             dl_oldest_first: false,
             remote_folders: Vec::new(),
             remote_form: Default::default(),
@@ -540,6 +546,7 @@ impl App {
         }
         self.matcher = status::Matcher::build(&self.comics, &self.db.marked_issues());
         self.comics_dirty = false;
+        self.storage.stale = true;
     }
 
     /// Android: keeps a copy of the database in the library folder, which outlives the app, and restores it into a new
@@ -743,6 +750,7 @@ impl App {
                         self.set_dl(&key, DlState::Running(done as usize, total as usize));
                     }
                 }
+                Msg::StorageMeasured(sizes, cache) => self.on_storage_measured(sizes, cache),
                 Msg::RemoteDone(id, download, res) => self.on_remote_done(ctx, id, download, res),
                 m @ (Msg::MWeek(..) | Msg::MSeries(..) | Msg::MSearch(..) | Msg::MIssueDetail(..) | Msg::Found(..) | Msg::Packs(..) | Msg::Manga(..) | Msg::PullFound(..)) => {
                     self.on_metron_msg(ctx, m)
@@ -1165,11 +1173,11 @@ impl App {
             (matches!(v, View::Library | View::Comic(_) | View::LibrarySeries(_)), "📚", "Library", Some(View::Library)),
             (matches!(v, View::Browse | View::Series), "🔍", "Discover", Some(browse)),
             (matches!(v, View::Pulls | View::MetronSeries(_)), "📅", "Pulls", Some(View::Pulls)),
-            (v == View::Settings, "☰", "More", None),
+            (matches!(v, View::Settings | View::Storage), "☰", "More", None),
         ]
     }
 
-    /// More's entries (rail menu and phone page): Settings, Full screen (desktop), then the version.
+    /// More's entries (rail menu and phone page): Settings, Storage, Full screen (desktop), then the version.
     /// Returns the view picked; Full screen acts here.
     fn more_items(&mut self, ui: &mut egui::Ui, width: f32, h: f32) -> Option<View> {
         let mut go = None;
@@ -1178,6 +1186,11 @@ impl App {
         };
         if item(ui, self.view == View::Settings, "⚙   Settings", "") {
             go = Some(View::Settings);
+        }
+        if item(ui, self.view == View::Storage, "🗄   Storage", "") {
+            // Files may have changed outside the app.
+            self.storage.stale = true;
+            go = Some(View::Storage);
         }
         if !MOBILE && item(ui, false, if self.fullscreen { "⛶   Exit full screen" } else { "⛶   Full screen" }, "F11") {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.fullscreen));
@@ -1785,6 +1798,7 @@ impl eframe::App for App {
             View::Comic(id) => self.comic_page_ui(ui, id),
             View::LibrarySeries(id) => self.library_series_ui(ui, id),
             View::Settings => self.settings_ui(ui),
+            View::Storage => self.storage_ui(ui),
             View::Reader => {}
         });
         #[cfg(target_os = "android")]
@@ -1894,6 +1908,7 @@ fn parse_view(name: &str, reader_open: bool) -> View {
         "Browse" => View::Browse,
         "Pulls" => View::Pulls,
         "Settings" => View::Settings,
+        "Storage" => View::Storage,
         "Reader" if reader_open => View::Reader,
         v => match v.split_once(':') {
             Some(("MetronSeries", id)) => id.parse().map_or(View::Library, View::MetronSeries),
@@ -1916,6 +1931,7 @@ fn view_name(v: View) -> &'static str {
         View::LibrarySeries(_) => "Series",
         View::Reader => "Reader",
         View::Settings => "Settings",
+        View::Storage => "Storage",
     }
 }
 
