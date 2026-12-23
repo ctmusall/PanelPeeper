@@ -1,4 +1,4 @@
-//! The app's one look: a dark palette, a four-step type scale and the egui style built from them.
+//! The app's one look: a dark palette, a five-step type scale and the egui style built from them.
 
 use egui::{Color32, CornerRadius, Stroke};
 
@@ -28,10 +28,12 @@ pub const INK_DARK: Color32 = Color32::from_rgb(0x08, 0x09, 0x0b);
 pub const SCRIM: Color32 = Color32::from_black_alpha(180);
 
 /// Type scale.
-pub const SMALL: f32 = 12.0;
-pub const BODY: f32 = 14.0;
-pub const TITLE: f32 = 16.0;
-pub const HEADING: f32 = 20.0;
+pub const SMALL: f32 = 14.0;
+pub const BODY: f32 = 16.0;
+/// Navigation: the rail's destinations and a view's tabs.
+pub const NAV: f32 = 18.0;
+pub const TITLE: f32 = 20.0;
+pub const HEADING: f32 = 24.0;
 
 pub const RADIUS: u8 = 8;
 
@@ -44,29 +46,19 @@ pub fn ink_on(fill: Color32) -> Color32 {
     if l > 150 { INK_DARK } else { Color32::WHITE }
 }
 
-/// `size` from the type scale, one step up while touch sizing is on (body text is larger then).
-pub fn sized(ui: &egui::Ui, size: f32) -> f32 {
-    if egui::TextStyle::Body.resolve(ui.style()).size > BODY { step_up(size) } else { size }
-}
-
-fn step_up(size: f32) -> f32 {
-    [SMALL, BODY, TITLE, HEADING, 24.0].into_iter().find(|&x| x > size).unwrap_or(size)
-}
-
-/// Dark theme and sizes. `touch` keeps 44 point hit targets and raises every text size one step.
+/// Dark theme and sizes. `touch` keeps 44 point hit targets; text is the same size either way.
 pub fn apply(ctx: &egui::Context, touch: bool) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |s| {
         let d = egui::Style::default();
         s.spacing = d.spacing.clone();
-        let step = |size: f32| if touch { step_up(size) } else { size };
         use egui::{FontFamily::*, FontId, TextStyle};
         s.text_styles = [
-            (TextStyle::Small, FontId::new(step(SMALL), Proportional)),
-            (TextStyle::Body, FontId::new(step(BODY), Proportional)),
-            (TextStyle::Button, FontId::new(step(BODY), Proportional)),
-            (TextStyle::Heading, FontId::new(step(HEADING), Proportional)),
-            (TextStyle::Monospace, FontId::new(step(BODY), Monospace)),
+            (TextStyle::Small, FontId::new(SMALL, Proportional)),
+            (TextStyle::Body, FontId::new(BODY, Proportional)),
+            (TextStyle::Button, FontId::new(BODY, Proportional)),
+            (TextStyle::Heading, FontId::new(HEADING, Proportional)),
+            (TextStyle::Monospace, FontId::new(BODY, Monospace)),
         ]
         .into();
         if touch {
@@ -76,8 +68,8 @@ pub fn apply(ctx: &egui::Context, touch: bool) {
             s.spacing.scroll.bar_width = 16.0;
         } else {
             s.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            s.spacing.button_padding = egui::vec2(8.0, 4.0);
-            s.spacing.interact_size.y = 24.0;
+            s.spacing.button_padding = egui::vec2(12.0, 6.0);
+            s.spacing.interact_size.y = 32.0;
         }
         s.spacing.window_margin = egui::Margin::same(if touch { 16 } else { 12 });
         s.visuals = visuals();

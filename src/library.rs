@@ -324,7 +324,7 @@ impl App {
                 });
                 ui.separator();
                 sort_comics(&self.comics, &mut shown, self.lib.sort, self.lib.desc);
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.comic_grid(ui, &shown, &mut loads, &mut actions));
+                egui::ScrollArea::vertical().id_salt(("group", &name)).auto_shrink(false).show(ui, |ui| self.comic_grid(ui, &shown, &mut loads, &mut actions));
                 return;
             }
 
@@ -447,6 +447,10 @@ impl App {
                 }
                 if self.pulls.linking.as_ref().is_some_and(|l| l.0 == id) {
                     self.link_card(ui);
+                }
+                if let Some(about) = self.db.series_meta(id).map(|m| m.description).filter(|d| !d.is_empty()) {
+                    ui.add_space(4.0);
+                    sortbar::titled_card(ui, "About this series", |ui| crate::widgets::description(ui, id, &about));
                 }
                 ui.add_space(4.0);
                 let mut loads = 0;
@@ -864,6 +868,15 @@ impl App {
             ui.add_space(gap);
         }
 
+        let summary = match c.metron_issue_id {
+            Some(issue) if c.summary.is_empty() => self.issue_description(ui.ctx(), issue),
+            _ => c.summary.clone(),
+        };
+        if !summary.is_empty() {
+            sortbar::titled_card(ui, "Summary", |ui| crate::widgets::description(ui, c.id, &summary));
+            ui.add_space(gap);
+        }
+
         if self.lib.edit.as_ref().is_some_and(|e| e.id == c.id) {
             self.edit_card(ui);
         } else {
@@ -897,13 +910,9 @@ impl App {
             ui.add_space(gap);
             self.link_card(ui);
         }
-        if !c.summary.is_empty() {
-            ui.add_space(gap);
-            sortbar::titled_card(ui, "Summary", |ui| ui.label(&c.summary));
-        }
         if let Some(issue) = c.metron_issue_id {
             ui.add_space(gap);
-            sortbar::titled_card(ui, "Creators", |ui| self.credits_ui(ui, issue, c.summary.is_empty()));
+            sortbar::titled_card(ui, "Creators", |ui| self.credits_ui(ui, issue));
         }
         ui.add_space(gap);
         sortbar::titled_card(ui, "Notes", |ui| self.note_editor(ui, "comic", c.id));

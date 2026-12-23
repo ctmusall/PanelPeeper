@@ -45,7 +45,7 @@ A comic book reader and library manager for Windows, Linux, Android and iOS, wri
 - Tabs: This week (new for your pulls, unread from your pulls, coming soon), Releases, My pulls and Wants
 - Weekly releases (Sunday to Saturday), with your pulls and wanted issues shown first; browse back and forward by week
 - Pull a series from Discover, a post or a series page to follow it. New issues of pulled series and wanted issues can download automatically from GetComics, checked every 6 hours.
-- Series pages show "n of m on device", Pull, Auto-download and "Download n not downloaded", then every issue with filters (Not downloaded, On device, Read, Wanted, Upcoming). A selected issue opens in a side panel (a sheet on phones) with Want, Add to list, Own a copy, Mark read, creators and the synopsis.
+- Series pages show "n of m on device", Pull, Auto-download and "Download n not downloaded", then every issue with filters (Not downloaded, On device, Read, Wanted, Upcoming). A selected issue opens in a side panel (a full page on phones) with Want, Add to list, Own a copy, Mark read, creators and the synopsis.
 - Want list, 1–5 star ratings and notes for series, issues and library comics
 - Custom lists (reading orders, favourites) of library comics and Metron issues, with manual ordering
 - Link a library series to Metron from its details panel so owned issues are recognized

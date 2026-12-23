@@ -953,11 +953,12 @@ impl Reader {
         let narrow = crate::compact(ctx) || avail.width() < 700.0;
         let top = egui::Area::new(egui::Id::unique("reader_top"))
             .fixed_pos(avail.left_top())
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle) // under the full-page sheets
             .show(ctx, |ui| {
                 egui::Frame::new().fill(theme::SCRIM).inner_margin(8.0).show(ui, |ui| {
                     ui.set_width(avail.width() - 16.0);
                     ui.horizontal(|ui| {
+                        ui.set_min_height(crate::sortbar::ICON);
                         let back = if narrow { crate::sortbar::icon_button(ui, "‹") } else { ui.button(format!("‹ {}", self.back)) };
                         if back.clicked() {
                             self.events.push(ReaderEvent::Close);
@@ -982,7 +983,7 @@ impl Reader {
         let bottom = egui::Area::new(egui::Id::unique("reader_bottom"))
             .pivot(egui::Align2::LEFT_BOTTOM)
             .fixed_pos(avail.left_bottom())
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle) // under the full-page sheets
             .show(ctx, |ui| {
                 egui::Frame::new().fill(theme::SCRIM).inner_margin(8.0).show(ui, |ui| {
                     ui.set_width(avail.width() - 16.0);
@@ -1011,29 +1012,22 @@ impl Reader {
         self.bar_h = (top.response.rect.height(), bottom.response.rect.height());
     }
 
-    /// Reader options in a sheet, on every layout.
+    /// Reader options on a page of their own, on every layout.
     fn options_sheet(&mut self, ctx: &egui::Context) {
-        let screen = ctx.content_rect();
         let fit_before = self.fit_w;
-        let modal = egui::Modal::new(egui::Id::unique("reader_options")).show(ctx, |ui| {
-            ui.set_width((screen.width() - 48.0).min(480.0));
-            ui.heading("Reader options");
-            egui::ScrollArea::vertical().max_height(screen.height() * 0.7).show(ui, |ui| {
-                options_ui(ui, &mut self.settings, Some(&mut self.fit_w));
-                if !crate::MOBILE {
-                    let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                    if ui.button(if fs { "Exit full screen" } else { "Full screen" }).on_hover_text("F11").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
-                    }
+        let page = crate::sortbar::page(ctx, egui::Id::unique("reader_options"), "Reader options", |ui| {
+            options_ui(ui, &mut self.settings, Some(&mut self.fit_w));
+            if !crate::MOBILE {
+                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                if ui.button(if fs { "Exit full screen" } else { "Full screen" }).on_hover_text("F11").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
                 }
-            });
-            ui.add_space(8.0);
-            ui.vertical_centered_justified(|ui| ui.button("Done").clicked()).inner
+            }
         });
         if self.fit_w != fit_before {
             (self.zoom, self.pan) = (1.0, Vec2::ZERO);
         }
-        if modal.inner || modal.should_close() {
+        if page.closed {
             self.sheet = false;
         }
     }
@@ -1193,6 +1187,36 @@ mod tests {
                     assert_eq!(h.r.page, 0, "{case}: Home");
                 }
             }
+        }
+    }
+
+    /// The bars' ⚙ opens the options over the bars without turning the page, again and again.
+    #[test]
+    fn options_cover_the_bars() {
+        let mut h = Harness::new(ReaderSettings { mode: Mode::Single, rtl: false, anim: Anim::None, shadow: true, ambience: Ambience::Off, sound: false });
+        h.r.hint = false;
+        h.r.toolbar = true;
+        h.idle(0.5);
+        for _ in 0..3 {
+            let gear = pos2(1116.0, 30.0);
+            h.frame(vec![egui::Event::PointerMoved(gear), Harness::button(gear, true)]);
+            h.frame(vec![Harness::button(gear, false)]);
+            h.idle(1.0);
+            assert!(h.r.sheet, "opens");
+            assert_eq!(h.r.page, 0, "the page stays");
+            // The bars hide, then the pointer near the edge brings them back while the options are open.
+            h.r.toolbar = false;
+            h.frame(vec![egui::Event::PointerGone]);
+            h.idle(3.0);
+            h.frame(vec![egui::Event::PointerMoved(gear)]);
+            h.idle(0.5);
+            for at in [pos2(60.0, 30.0), gear, pos2(600.0, 780.0)] {
+                assert_eq!(h.ctx.layer_id_at(at).map(|l| l.id), Some(egui::Id::unique("reader_options")), "on top at {at:?}");
+            }
+            h.key(Key::Escape);
+            assert!(!h.r.sheet, "closes");
+            h.r.toolbar = true;
+            h.idle(0.5);
         }
     }
 

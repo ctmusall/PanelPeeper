@@ -378,8 +378,14 @@ impl App {
         self.spawn(ctx, move || Msg::MIssueDetail(id, metron::issue_detail(&token, id)));
     }
 
-    /// Creators by role and synopsis for a Metron issue (loads on first view).
-    pub(crate) fn credits_ui(&mut self, ui: &mut egui::Ui, issue_id: i64, show_description: bool) {
+    /// Synopsis of a Metron issue (loads on first view; empty until then).
+    pub(crate) fn issue_description(&mut self, ctx: &egui::Context, issue_id: i64) -> String {
+        self.ensure_issue_detail(ctx, issue_id);
+        self.db.issue_detail(issue_id).map(|d| d.description).unwrap_or_default()
+    }
+
+    /// Creators by role for a Metron issue (loads on first view).
+    pub(crate) fn credits_ui(&mut self, ui: &mut egui::Ui, issue_id: i64) {
         let ctx = ui.ctx().clone();
         self.ensure_issue_detail(&ctx, issue_id);
         match self.db.issue_detail(issue_id) {
@@ -400,10 +406,6 @@ impl App {
                         ui.end_row();
                     }
                 });
-                if show_description && !d.description.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(&d.description);
-                }
             }
             None if self.pulls.loading_details.contains(&issue_id) => {
                 ui.horizontal(|ui| {
@@ -865,12 +867,13 @@ impl App {
         });
         egui::CentralPanel::default().show(ui, |ui| {
             self.metron_banner(ui);
-            match self.pulls.tab {
+            // Each tab keeps its own scroll position.
+            ui.push_id(self.pulls.tab as u8, |ui| match self.pulls.tab {
                 Tab::Home => self.home_ui(ui, &mut acts),
                 Tab::Week => self.week_ui(ui, &mut acts),
                 Tab::Pulls => self.my_pulls_ui(ui, &mut acts),
                 Tab::Want => self.want_ui(ui, &mut acts),
-            }
+            });
         });
         self.apply(&ctx, acts);
     }
@@ -1046,7 +1049,7 @@ impl App {
             if ui.button("‹").on_hover_text("Previous week").clicked() {
                 acts.push(Act::Week(-1));
             }
-            ui.label(egui::RichText::new(week_label(start)).strong().size(theme::sized(ui, theme::TITLE)));
+            ui.label(egui::RichText::new(week_label(start)).strong().size(theme::TITLE));
             if ui.button("›").on_hover_text("Next week").clicked() {
                 acts.push(Act::Week(1));
             }
@@ -1397,19 +1400,15 @@ impl App {
             });
         });
 
-        // The selected issue: a panel on the right on wide windows, a sheet on phones. The panel is always there
+        // The selected issue: a panel on the right on wide windows, a page on phones. The panel is always there
         // (empty when closed): one that comes and goes shifts the automatic ids after it.
         let sel = self.pulls.selected_issue.and_then(|s| issues.iter().find(|i| i.id == s).cloned());
         let compact = crate::compact(&ctx);
         if let Some(sel) = sel.as_ref().filter(|_| compact) {
-            let screen = ctx.content_rect();
-            let modal = egui::Modal::new(egui::Id::NULL.with("issue_sheet")).show(&ctx, |ui| {
-                ui.set_width((screen.width() - 48.0).min(480.0));
-                egui::ScrollArea::vertical().max_height(screen.height() * 0.75).show(ui, |ui| {
-                    self.issue_panel(ui, sel, &statuses[&sel.id], wanted.contains(&sel.id), &lists, &mut acts);
-                });
+            let page = crate::sortbar::page(&ctx, egui::Id::NULL.with(("issue_page", sel.id)), &sel.label(), |ui| {
+                self.issue_panel(ui, sel, &statuses[&sel.id], wanted.contains(&sel.id), &lists, &mut acts);
             });
-            if modal.should_close() {
+            if page.closed {
                 acts.push(Act::SelectIssue(None));
             }
         }
@@ -1418,7 +1417,15 @@ impl App {
         let panel = if wide_open { panel.exact_size(340.0).frame(crate::sortbar::toolbar_frame(ui).inner_margin(12)) } else { panel.exact_size(0.0).frame(egui::Frame::NONE) };
         panel.show(ui, |ui| {
             if let Some(sel) = sel.as_ref().filter(|_| wide_open) {
-                egui::ScrollArea::vertical().id_salt("issue_panel").show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("issue_panel", sel.id)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(sel.label()).strong().size(theme::TITLE));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                acts.push(Act::SelectIssue(None));
+                            }
+                        });
+                    });
                     self.issue_panel(ui, sel, &statuses[&sel.id], wanted.contains(&sel.id), &lists, &mut acts);
                 });
             }
@@ -1475,6 +1482,17 @@ impl App {
             let narrow = ui.available_width() < 900.0;
             let tiny = ui.available_width() < 500.0;
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if let Some(s) = info.as_ref().filter(|s| !s.genres.is_empty() || !s.description.is_empty()) {
+                    crate::sortbar::titled_card(ui, "About this series", |ui| {
+                        if !s.genres.is_empty() {
+                            ui.weak(&s.genres);
+                        }
+                        if !s.description.is_empty() {
+                            widgets::description(ui, id, &s.description);
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
                 self.packs_card(ui, id, &pack_missing, &mut acts);
                 if view.is_empty() {
                     ui.label("No issues match.");
@@ -1521,21 +1539,13 @@ impl App {
                         acts.push(Act::SelectIssue(if selected { None } else { Some(is.id) }));
                     }
                 }
-                // Below the issues: your rating and notes, then the tracker's description.
+                // Below the issues: your rating and notes.
                 ui.add_space(12.0);
-                crate::sortbar::titled_card(ui, "About this series", |ui| {
+                crate::sortbar::titled_card(ui, "Your rating and notes", |ui| {
                     if let Some(r) = stars(ui, self.db.mark("series", id).rating) {
                         acts.push(Act::Rate("series", id, r));
                     }
                     self.note_editor(ui, "series", id);
-                    if let Some(s) = &info {
-                        if !s.genres.is_empty() {
-                            ui.weak(&s.genres);
-                        }
-                        if !s.description.is_empty() {
-                            ui.label(&s.description);
-                        }
-                    }
                 });
                 crate::keep_focus_visible(ui);
             });
@@ -1543,17 +1553,9 @@ impl App {
         self.apply(&ctx, acts);
     }
 
-    /// The selected issue on the Series page: its cover and status, the action bar (state button, Want, Add to
+    /// The selected issue on the Series page: its cover, status and description, the action bar (state button, Want, Add to
     /// list, Import file…), Own a copy and Mark read, rating, credits and notes.
     fn issue_panel(&mut self, ui: &mut egui::Ui, sel: &MIssue, st: &Status, wanted: bool, lists: &[(i64, String, i64)], acts: &mut Vec<Act>) {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(sel.label()).strong().size(theme::sized(ui, theme::TITLE)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
-                    acts.push(Act::SelectIssue(None));
-                }
-            });
-        });
         let w = ui.available_width().min(160.0);
         let (rect, _) = ui.allocate_exact_size(vec2(w, w * 1.5), Sense::hover());
         self.paint_cover(ui, &sel.image, rect);
@@ -1561,6 +1563,11 @@ impl App {
         ui.colored_label(st.file.color(), st.file.label());
         if let Some(e) = st.file.error() {
             ui.colored_label(theme::FAILED, e);
+        }
+        let about = self.issue_description(ui.ctx(), sel.id);
+        if !about.is_empty() {
+            widgets::description(ui, sel.id, &about);
+            ui.add_space(4.0);
         }
         ui.horizontal_wrapped(|ui| {
             if let Some(next) = widgets::state_pill(ui, &st.file, st.read, Some(wanted)) {
@@ -1602,7 +1609,7 @@ impl App {
             acts.push(Act::Rate("issue", sel.id, r));
         }
         ui.separator();
-        self.credits_ui(ui, sel.id, true);
+        self.credits_ui(ui, sel.id);
         ui.add_space(4.0);
         self.note_editor(ui, "issue", sel.id);
     }
@@ -1697,7 +1704,7 @@ impl App {
         let mut acts = Vec::new();
         crate::sortbar::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("Link “{name}” to Metron")).strong().size(theme::sized(ui, theme::TITLE)));
+                ui.label(egui::RichText::new(format!("Link “{name}” to Metron")).strong().size(theme::TITLE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Cancel").clicked() {
                         open = false;
@@ -1789,39 +1796,33 @@ impl App {
     /// "Which series is this?": the candidates of an uncertain match, one row each.
     pub fn choose_series_prompt(&mut self, ctx: &egui::Context) {
         let Some(c) = self.pulls.choosing.clone() else { return };
-        let width = (ctx.content_rect().width() - 48.0).min(520.0);
-        let height = (ctx.content_rect().height() - 160.0).clamp(160.0, 520.0);
         let mut picked = None;
-        let modal = egui::Modal::new(egui::Id::NULL.with("choose_series")).show(ctx, |ui| {
-            ui.set_width(width);
-            ui.heading("Which series is this?");
+        let page = crate::sortbar::page(ctx, egui::Id::NULL.with(("choose_series", &c.url)), "Which series is this?", |ui| {
             ui.label(egui::RichText::new(&c.title).weak());
             ui.add_space(6.0);
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                for (i, (s, cover)) in c.candidates.iter().enumerate() {
-                    let years = if s.year_began > 0 { s.year_began.to_string() } else { String::new() };
-                    let issues = if s.issue_count > 0 { format!("{} issues", s.issue_count) } else { String::new() };
-                    let line = [s.publisher.as_str(), years.as_str(), issues.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-                    let best = i == 0 && c.candidates.len() > 1;
-                    let row = widgets::Row { title: &s.name, subtitle: &line, chip: best.then_some(("Best guess", theme::ACCENT)), ..Default::default() };
-                    let (thumb, _) = widgets::list_row(ui, row, |ui| {
-                        if ui.button("This one").clicked() {
-                            picked = Some(s.clone());
-                        }
-                    });
-                    self.paint_cover(ui, cover, thumb.rect);
-                    if thumb.clicked() {
+            for (i, (s, cover)) in c.candidates.iter().enumerate() {
+                let years = if s.year_began > 0 { s.year_began.to_string() } else { String::new() };
+                let issues = if s.issue_count > 0 { format!("{} issues", s.issue_count) } else { String::new() };
+                let line = [s.publisher.as_str(), years.as_str(), issues.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+                let best = i == 0 && c.candidates.len() > 1;
+                let row = widgets::Row { title: &s.name, subtitle: &line, chip: best.then_some(("Best guess", theme::ACCENT)), ..Default::default() };
+                let (thumb, _) = widgets::list_row(ui, row, |ui| {
+                    if ui.button("This one").clicked() {
                         picked = Some(s.clone());
                     }
-                    ui.separator();
+                });
+                self.paint_cover(ui, cover, thumb.rect);
+                if thumb.clicked() {
+                    picked = Some(s.clone());
                 }
-            });
+                ui.separator();
+            }
             ui.button("None of these").clicked()
         });
         if let Some(s) = picked {
             self.pulls.choosing = None;
             self.use_source_series(ctx, &c.url, c.then, &s);
-        } else if modal.inner || modal.should_close() {
+        } else if page.inner || page.closed {
             self.pulls.choosing = None;
             self.status = "Not linked. Discover searches Metron by any name.".into();
         }

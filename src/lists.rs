@@ -180,7 +180,7 @@ impl App {
             }
             let mut loads = 0;
             let wanted: Vec<i64> = self.db.wanted();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("list", list)).auto_shrink(false).show(ui, |ui| {
                 for (n, it) in items.iter().enumerate() {
                     // Title, status, the tracker issue, and the series the title opens.
                     let (title, st, issue, series) = match it.kind.as_str() {

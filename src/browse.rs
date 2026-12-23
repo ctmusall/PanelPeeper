@@ -26,6 +26,10 @@ pub struct BrowseState {
     pub(crate) by_series: bool,
     /// The current search is one series' issues (opened from a series card or an issue page): list them, ungrouped.
     series_search: bool,
+    /// The results a series search replaced, to go back to as they were.
+    saved: Option<Box<Saved>>,
+    /// New results have arrived: show them from the top.
+    to_top: bool,
     /// Items per request, sized to the first window (kept after, so page offsets stay consistent).
     per_page: u32,
     pub(crate) listing: Option<Result<ListPage, String>>,
@@ -44,6 +48,16 @@ pub struct BrowseState {
     tracker: Option<Result<Vec<(MSeries, String)>, String>>,
     tracker_req: u64,
     tracker_loading: bool,
+}
+
+/// Results put aside by [`BrowseState::enter_series`].
+struct Saved {
+    listing: ListPage,
+    query: String,
+    active_query: Option<String>,
+    page: u32,
+    sort: ListSort,
+    tracker: Option<Result<Vec<(MSeries, String)>, String>>,
 }
 
 /// Which tracker a Discover search also asks: AniList (`Some(true)`) for a manga site, Metron (`Some(false)`) when
@@ -73,8 +87,49 @@ impl BrowseState {
             }
             // A failed "load more" keeps what is shown; stop asking for further pages.
             (true, Err(_), Some(Ok(cur))) => cur.total_pages = self.page,
-            (_, res, _) => self.listing = Some(res),
+            (_, res, _) => {
+                self.listing = Some(res);
+                self.to_top = true;
+            }
         }
+    }
+
+    /// Search for one series' posts, putting the current results aside (unless they are about to be replaced).
+    fn enter_series(&mut self, name: String) {
+        let listing = self.listing.take();
+        if !self.series_search {
+            self.saved = match listing {
+                Some(Ok(listing)) if !self.loading || self.appending => Some(Box::new(Saved {
+                    listing,
+                    query: std::mem::take(&mut self.query),
+                    active_query: self.active_query.take(),
+                    // The reply to a "load more" still on its way is dropped: ask for that page again.
+                    page: self.page - self.loading as u32,
+                    sort: self.sort,
+                    tracker: self.tracker.take(),
+                })),
+                _ => None,
+            };
+        }
+        self.query = name.clone();
+        self.active_query = Some(name);
+        self.series_search = true;
+        self.clear_tracker();
+    }
+
+    /// Back from one series' posts to the results they were opened from. False when there are none.
+    pub(crate) fn leave_series(&mut self) -> bool {
+        let Some(s) = self.saved.take() else { return false };
+        self.clear_tracker();
+        (self.listing, self.query, self.active_query) = (Some(Ok(s.listing)), s.query, s.active_query);
+        (self.page, self.sort, self.tracker) = (s.page, s.sort, s.tracker);
+        self.series_search = false;
+        // Drops a reply still on its way.
+        self.req += 1;
+        self.loading = false;
+        self.appending = false;
+        self.to_top = false;
+        true
     }
 
     fn filtered(&self) -> bool {
@@ -253,6 +308,8 @@ impl App {
         if before != self.browse.source {
             self.db.set_setting("browse_source", self.browse.source().id());
             self.browse.active_query = None;
+            self.browse.series_search = false;
+            self.browse.saved = None;
             self.browse.clear_tracker();
             self.browse.page = 1;
             self.browse.load(&self.tx, ctx);
@@ -286,13 +343,13 @@ impl App {
         let series_source = manga || self.browse.source().id() == "metron";
         egui::Panel::top("browse_tools").frame(crate::sortbar::toolbar_frame(ui)).show(ui, |ui| {
             let mut go_home = false;
-            let spec = crate::sortbar::BarSpec { search: true, sheet: true, ..Default::default() };
+            let spec = crate::sortbar::BarSpec { search: true, sheet: true, back: self.browse.saved.is_some().then_some("Discover") };
             let bar = crate::sortbar::app_bar(ui, "browse_tools", spec, |ui, part| {
                 let searching = self.browse.active_query.is_some();
                 match part {
                     // Phones: the source picker is the title.
                     crate::sortbar::Part::Title if crate::sortbar::in_narrow_bar(ui) => self.source_picker(ui, &ctx),
-                    crate::sortbar::Part::Title => crate::sortbar::title(ui, "Discover"),
+                    crate::sortbar::Part::Title => crate::sortbar::title(ui, if self.browse.saved.is_some() { "Issues" } else { "Discover" }),
                     crate::sortbar::Part::Search => {
                         if !crate::sortbar::in_narrow_bar(ui) {
                             self.source_picker(ui, &ctx);
@@ -307,6 +364,7 @@ impl App {
                                 let q = self.browse.query.trim().to_string();
                                 self.browse.active_query = Some(q.clone());
                                 self.browse.series_search = false;
+                                self.browse.saved = None;
                                 self.browse.page = 1;
                                 self.browse.load(&self.tx, &ctx);
                                 self.search_tracker(&ctx, q);
@@ -378,11 +436,12 @@ impl App {
                                 self.browse.page = 1;
                                 self.browse.load(&self.tx, &ctx);
                             }
-                            ui.horizontal(|ui| {
+                            // Its width up front, so it wraps as one piece.
+                            ui.allocate_ui_with_layout(vec2(250.0, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.label("Years");
-                                ui.add(egui::TextEdit::singleline(&mut self.browse.year_from).hint_text("any").desired_width(44.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.browse.year_from).hint_text("any").desired_width(72.0));
                                 ui.label("–");
-                                ui.add(egui::TextEdit::singleline(&mut self.browse.year_to).hint_text("any").desired_width(44.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.browse.year_to).hint_text("any").desired_width(72.0));
                             })
                             .response
                             .on_hover_text("Release years in the titles, e.g. 2014–2014 for a pack spanning 2011–2024");
@@ -412,8 +471,8 @@ impl App {
                     _ => {}
                 }
             });
-            go_home |= bar.search_closed && self.browse.active_query.is_some();
-            if go_home {
+            go_home |= bar.back || (bar.search_closed && self.browse.active_query.is_some());
+            if go_home && !self.browse.leave_series() {
                 self.browse.query.clear();
                 self.browse.active_query = None;
                 self.browse.series_search = false;
@@ -522,7 +581,11 @@ impl App {
                 .floor()
                 .max(1.0) as usize;
             let rows = items.len().div_ceil(cols);
-            egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+            let mut area = egui::ScrollArea::vertical().id_salt(("results", self.browse.series_search)).auto_shrink(false);
+            if std::mem::take(&mut self.browse.to_top) {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show_rows(
                 ui,
                 card.y + 8.0,
                 rows,
@@ -763,7 +826,21 @@ impl App {
             let failed = statuses.iter().any(|s| s.file.error().is_some());
             let error_h = if failed { 3.0 * ui.text_style_height(&egui::TextStyle::Small) + 8.0 } else { 0.0 };
             let row_h = 66.0f32.max(ui.spacing().interact_size.y + 4.0) + error_h;
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(&series.url).auto_shrink(false).show(ui, |ui| {
+                if !series.description.is_empty() || !series.genres.is_empty() || !series.writers.is_empty() {
+                    crate::sortbar::titled_card(ui, "About", |ui| {
+                        if !series.writers.is_empty() {
+                            ui.label(format!("Writer: {}", series.writers.join(", ")));
+                        }
+                        if !series.genres.is_empty() {
+                            ui.weak(series.genres.join(", "));
+                        }
+                        if !series.description.is_empty() {
+                            widgets::description(ui, &series.url, &series.description);
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
                 for (issue, st) in series.issues.iter().zip(&statuses) {
                     if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h))) {
                         ui.allocate_space(vec2(ui.available_width(), row_h));
@@ -797,20 +874,6 @@ impl App {
                         })
                         .inner;
                     self.paint_cover(ui, &series.cover, thumb.rect);
-                }
-                if !series.description.is_empty() || !series.genres.is_empty() || !series.writers.is_empty() {
-                    ui.add_space(8.0);
-                    crate::sortbar::titled_card(ui, "About", |ui| {
-                        if !series.writers.is_empty() {
-                            ui.label(format!("Writer: {}", series.writers.join(", ")));
-                        }
-                        if !series.genres.is_empty() {
-                            ui.weak(series.genres.join(", "));
-                        }
-                        if !series.description.is_empty() {
-                            ui.label(&series.description);
-                        }
-                    });
                 }
             });
         });
@@ -869,10 +932,7 @@ fn series_cards(items: &[sources::Listing]) -> Vec<(sources::Listing, Option<Str
 impl App {
     /// Browse the site's posts for one series (a site search for its name), listed as issues.
     fn browse_series_issues(&mut self, ctx: &egui::Context, name: String) {
-        self.browse.query = name.clone();
-        self.browse.active_query = Some(name);
-        self.browse.series_search = true;
-        self.browse.clear_tracker();
+        self.browse.enter_series(name);
         self.browse.load(&self.tx, ctx);
         self.view = View::Browse;
     }
@@ -893,8 +953,8 @@ mod tests {
 
     #[test]
     fn page_size_follows_window() {
-        assert_eq!(per_page_for(vec2(1280.0, 800.0)), 8 * 3);
-        assert_eq!(per_page_for(vec2(1920.0, 1100.0)), 12 * 4);
+        assert_eq!(per_page_for(vec2(1280.0, 800.0)), 7 * 3);
+        assert_eq!(per_page_for(vec2(1920.0, 1100.0)), 10 * 4);
         assert_eq!(per_page_for(vec2(100.0, 50.0)), 1);
     }
 
@@ -942,6 +1002,7 @@ mod tests {
         let mut b = BrowseState { page: 1, req: 1, ..Default::default() };
         b.on_listing(1, page(&["a", "b"], 2));
         assert!(b.has_more());
+        assert!(std::mem::take(&mut b.to_top), "fresh results start at the top");
 
         // Next page: appended, duplicates dropped; a short page ends the list.
         b.page = 2;
@@ -951,6 +1012,7 @@ mod tests {
         let urls = |b: &BrowseState| b.listing.as_ref().unwrap().as_ref().unwrap().items.iter().map(|i| i.url.clone()).collect::<Vec<_>>();
         assert_eq!(urls(&b), ["a", "b", "c"]);
         assert!(!b.has_more());
+        assert!(!b.to_top, "more results keep the place");
 
         // A stale reply is ignored; a failed "load more" keeps the list and stops paging.
         b.on_listing(1, page(&["x"], 9));
@@ -967,5 +1029,52 @@ mod tests {
         b.req = 4;
         b.on_listing(4, page(&["z"], 1));
         assert_eq!(urls(&b), ["z"]);
+    }
+
+    #[test]
+    fn series_posts_go_back_to_the_results() {
+        let listing = || Some(Ok(ListPage { items: vec![sources::Listing { url: "a".into(), ..Default::default() }], total_pages: 9 }));
+        // Page 3 is on its way when the series is opened.
+        let mut b = BrowseState { page: 3, req: 5, loading: true, appending: true, listing: listing(), ..Default::default() };
+        b.enter_series("Saga".into());
+        assert!(b.series_search && b.listing.is_none() && b.active_query.as_deref() == Some("Saga"));
+        // Another series from there keeps the first results.
+        b.enter_series("Batman".into());
+        (b.page, b.req) = (1, 6);
+        assert!(b.leave_series());
+        assert_eq!((b.page, b.loading, b.series_search, b.active_query.clone()), (2, false, false, None));
+        b.on_listing(6, Err("late".into()));
+        assert_eq!(b.listing.as_ref().unwrap().as_ref().unwrap().items.len(), 1, "a late reply is dropped");
+        assert!(!b.to_top && !b.leave_series());
+
+        // Results about to be replaced are not worth going back to.
+        let mut b = BrowseState { page: 1, loading: true, listing: listing(), ..Default::default() };
+        b.enter_series("Saga".into());
+        assert!(!b.leave_series());
+    }
+
+    #[test]
+    fn views_keep_their_own_scroll_position() {
+        let ctx = egui::Context::default();
+        let show = |view: View, set: Option<f32>, height: f32| {
+            let mut at = 0.0;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.push_id(view, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+                        if let Some(y) = set {
+                            area = area.vertical_scroll_offset(y);
+                        }
+                        at = area.show(ui, |ui| ui.allocate_space(vec2(10.0, height))).state.clamped_offset().y;
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            at
+        };
+        show(View::Browse, None, 90000.0);
+        assert_eq!(show(View::Browse, Some(500.0), 90000.0), 500.0);
+        assert_eq!(show(View::Series, None, 10.0), 0.0);
+        assert_eq!(show(View::Browse, None, 90000.0), 500.0);
     }
 }

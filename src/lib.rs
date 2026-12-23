@@ -157,7 +157,7 @@ fn default_library_dir() -> PathBuf {
     if cfg!(target_os = "ios") { home.join("Documents") } else { home.join("Comics") }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum View {
     Library,
     Browse,
@@ -1041,11 +1041,7 @@ impl App {
 
     /// Android: explains why downloads need "All files access" and opens the setting.
     fn storage_prompt(&mut self, ctx: &egui::Context) {
-        let width = (ctx.content_rect().width() - 48.0).min(420.0);
-        let modal = egui::Modal::new(egui::Id::NULL.with("need_storage")).show(ctx, |ui| {
-            ui.set_width(width);
-            ui.heading("Allow file access");
-            ui.add_space(4.0);
+        let page = sortbar::page(ctx, egui::Id::NULL.with("need_storage"), "Allow file access", |ui| {
             ui.label(format!(
                 "Panel Peeper saves downloads to {}, where your file manager and PC can see them. Android only lets apps write there with \"All files access\".",
                 self.lib_dir.display()
@@ -1054,14 +1050,14 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| (ui.button("Open settings").clicked(), ui.button("Not now").clicked())).inner
         });
-        let (open, later) = modal.inner;
+        let (open, later) = page.inner;
         if open {
             #[cfg(target_os = "android")]
             if let Err(e) = android::request_storage_access() {
                 self.status = format!("Could not open the permission page: {e}");
             }
         }
-        if open || later || modal.should_close() {
+        if open || later || page.closed {
             self.need_storage = false;
         }
     }
@@ -1103,7 +1099,7 @@ impl App {
             let icon = self.app_icon(ui.ctx());
             egui::Panel::left("nav")
                 .resizable(false)
-                .exact_size(if collapsed { 72.0 } else { 196.0 })
+                .exact_size(if collapsed { 72.0 } else { 228.0 })
                 .frame(frame.inner_margin(10))
                 .show(ui, |ui| {
                     // The app icon heads the rail; clicking it collapses the rail to icons (and back).
@@ -1112,7 +1108,7 @@ impl App {
                             // than the collapsed rail.
                             let r = ui.add(
                                 egui::Image::new(&icon)
-                                    .fit_to_exact_size(egui::vec2(32.0, 32.0))
+                                    .fit_to_exact_size(egui::vec2(40.0, 40.0))
                                     .sense(egui::Sense::click()),
                             );
                             if !collapsed {
@@ -1173,13 +1169,12 @@ impl App {
         ]
     }
 
-    /// More's entries (rail menu and phone sheet): Settings, Full screen (desktop), then the version.
+    /// More's entries (rail menu and phone page): Settings, Full screen (desktop), then the version.
     /// Returns the view picked; Full screen acts here.
     fn more_items(&mut self, ui: &mut egui::Ui, width: f32, h: f32) -> Option<View> {
         let mut go = None;
-        let size = if h > 40.0 { theme::TITLE } else { theme::BODY };
         let item = |ui: &mut egui::Ui, selected: bool, text: &str, right: &str| {
-            ui.add(egui::Button::selectable(selected, egui::RichText::new(text).size(size)).right_text(right).min_size(egui::vec2(width, h))).clicked()
+            ui.add(egui::Button::selectable(selected, egui::RichText::new(text).size(theme::NAV)).right_text(right).min_size(egui::vec2(width, h))).clicked()
         };
         if item(ui, self.view == View::Settings, "⚙   Settings", "") {
             go = Some(View::Settings);
@@ -1250,13 +1245,9 @@ impl App {
             }
         });
         if ui.data(|d| d.get_temp::<bool>(more_id).unwrap_or(false)) {
-            let width = (ui.ctx().content_rect().width() - 48.0).min(480.0);
-            let modal = egui::Modal::new(more_id.with("modal")).show(ui.ctx(), |ui| {
-                ui.set_width(width);
-                self.more_items(ui, width, 48.0)
-            });
-            go = go.or(modal.inner);
-            if go.is_some() || modal.should_close() {
+            let page = sortbar::page(ui.ctx(), more_id.with("page"), "More", |ui| self.more_items(ui, ui.available_width(), 48.0));
+            go = go.or(page.inner);
+            if go.is_some() || page.closed {
                 ui.data_mut(|d| d.remove_temp::<bool>(more_id));
             }
         }
@@ -1276,19 +1267,19 @@ impl App {
                 // Exact rail width (min_size adds the button padding and overhangs the rail), glyph centred under
                 // the app icon by the grow atoms on both sides; no gap, or the atom gaps overflow the rail.
                 ui.add_sized(
-                    egui::vec2(width, 36.0),
+                    egui::vec2(width, 44.0),
                     egui::Button::selectable(selected, (egui::Atom::grow(), egui::RichText::new(glyph).size(theme::HEADING), egui::Atom::grow())).gap(0.0),
                 )
                 .on_hover_text(label)
             } else {
-                ui.add(egui::Button::selectable(selected, format!("{glyph}  {label}")).min_size(egui::vec2(width, 32.0)))
+                ui.add(egui::Button::selectable(selected, egui::RichText::new(format!("{glyph}  {label}")).size(theme::NAV)).min_size(egui::vec2(width, 44.0)))
             };
             match view {
                 Some(v) if r.clicked() => go = Some(v),
                 Some(_) => {}
                 None => {
                     egui::Popup::menu(&r).align(egui::RectAlign::RIGHT_START).show(|ui| {
-                        if let Some(v) = self.more_items(ui, 200.0, 32.0) {
+                        if let Some(v) = self.more_items(ui, 220.0, 44.0) {
                             go = Some(v);
                         }
                     });
@@ -1300,22 +1291,14 @@ impl App {
         }
     }
 
-    /// Activity: every download and network copy. A panel on the right on wide windows, a sheet on phones;
+    /// Activity: every download and network copy. A panel on the right on wide windows, a page on phones;
     /// opened by the Activity button in every app bar.
     fn activity(&mut self, ui: &mut egui::Ui) {
         let open_id = egui::Id::NULL.with("activity_open");
         let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
         let mut close = false;
         if open && compact(ui.ctx()) {
-            let screen = ui.ctx().content_rect();
-            let modal = egui::Modal::new(open_id.with("sheet")).show(ui.ctx(), |ui| {
-                ui.set_width((screen.width() - 48.0).min(480.0));
-                ui.heading("Activity");
-                egui::ScrollArea::vertical().max_height(screen.height() * 0.7).show(ui, |ui| self.activity_list(ui));
-                ui.add_space(8.0);
-                ui.vertical_centered_justified(|ui| ui.button("Done").clicked()).inner
-            });
-            close = modal.inner || modal.should_close();
+            close = sortbar::page(ui.ctx(), open_id.with("page"), "Activity", |ui| self.activity_list(ui)).closed;
         }
         // Always shown, empty when closed: a panel that comes and goes shifts the automatic ids after it.
         let wide_open = open && !compact(ui.ctx());
@@ -1361,11 +1344,8 @@ impl App {
             Series,
         }
         let mut act = None;
-        let width = (ctx.content_rect().width() - 48.0).min(420.0);
-        let modal = egui::Modal::new(egui::Id::unique("end_of_issue")).show(ctx, |ui| {
-            ui.set_width(width);
+        let page = sortbar::page(ctx, egui::Id::NULL.with(("end_of_issue", id)), "End of this issue", |ui| {
             ui.label(egui::RichText::new(c.display_title()).strong().size(theme::TITLE));
-            ui.label(egui::RichText::new("End of this issue").color(theme::WEAK));
             ui.add_space(8.0);
             let read = ui.add(egui::Button::selectable(c.read, if c.read { "Read ✔" } else { "Mark read" }));
             if read.on_hover_text(if c.read { "Mark unread" } else { "Mark this issue read" }).clicked() {
@@ -1402,8 +1382,8 @@ impl App {
                 }
             });
         });
-        // Tap outside, Escape or Back; Mark read and downloads keep the card up.
-        if modal.should_close()
+        // Mark read and downloads keep the page up.
+        if page.closed
             && let Some(r) = &mut self.reader
         {
             r.end = false;
@@ -1795,7 +1775,8 @@ impl eframe::App for App {
         self.nav(ui);
         self.activity(ui);
         status_toast(&ctx, &self.status);
-        match self.view {
+        // Every central panel has the same id: without one per view, all views share one scroll position.
+        ui.push_id(self.view, |ui| match self.view {
             View::Library => self.library_ui(ui),
             View::Browse => self.browse_ui(ui),
             View::Series => self.series_ui(ui),
@@ -1805,7 +1786,7 @@ impl eframe::App for App {
             View::LibrarySeries(id) => self.library_series_ui(ui, id),
             View::Settings => self.settings_ui(ui),
             View::Reader => {}
-        }
+        });
         #[cfg(target_os = "android")]
         android::end_frame(ui.ctx());
     }
@@ -1820,7 +1801,10 @@ impl App {
             let ppp = ui.ctx().pixels_per_point();
             let [l, t, r, b] = android::insets().map(|v| v / ppp);
             // Taller than any navigation bar: the on-screen keyboard is up.
-            ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("keyboard_up"), b > 150.0));
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::NULL.with("keyboard_up"), b > 150.0);
+                d.insert_temp(sortbar::insets_id(), [l, t, r, b].map(|v| v.max(0.0)));
+            });
             let fill = if self.view == View::Reader {
                 egui::Color32::BLACK
             } else {
@@ -1852,6 +1836,10 @@ impl App {
         // Library › Lists with a list open: back to the list of lists.
         if self.view == View::Library && self.lib.tab == library::LibTab::Lists && self.open_list().is_some() {
             self.close_list();
+            return;
+        }
+        // One series' posts in Discover: back to the results they were opened from.
+        if self.view == View::Browse && self.browse.leave_series() {
             return;
         }
         while let Some(v) = self.history.pop() {

@@ -5,8 +5,8 @@ use crate::theme;
 use egui::{Color32, FontId, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
 
 /// A grid card on wide windows, and the height of its cover; [`crate::sortbar::scaled_card`] fits it to phones.
-pub const CARD: Vec2 = vec2(150.0, 268.0);
-pub const COVER_H: f32 = 220.0;
+pub const CARD: Vec2 = vec2(176.0, 308.0);
+pub const COVER_H: f32 = 258.0;
 /// List row thumbnail.
 pub const THUMB: Vec2 = vec2(40.0, 60.0);
 
@@ -310,22 +310,22 @@ pub fn state_pill(ui: &mut egui::Ui, s: &FileStatus, read: ReadStatus, want: Opt
 /// The Activity button: a ring filled to the overall `progress` of the `count` active downloads, the count in a
 /// badge, a down arrow inside. Highlighted while the Activity panel is `open`.
 pub fn activity_button(ui: &mut egui::Ui, count: usize, progress: f32, open: bool) -> egui::Response {
-    let side = ui.spacing().interact_size.y.max(32.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    // As big as the icon buttons beside it, so they line up.
+    let (rect, resp) = ui.allocate_exact_size(vec2(crate::sortbar::ICON, crate::sortbar::ICON), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if open || resp.hovered() {
             p.rect_filled(rect, theme::RADIUS, if open { theme::HI } else { theme::RAISED });
         }
         let c = rect.center();
-        let r = 11.0;
+        let r = 14.0;
         let busy = count > 0;
         p.circle_stroke(c, r, Stroke::new(2.0, if busy { Color32::from_white_alpha(64) } else { theme::LINE }));
         if busy && progress > 0.0 {
             let top = -std::f32::consts::FRAC_PI_2;
             p.add(egui::Shape::line(arc(c, r, top, top + std::f32::consts::TAU * progress.min(1.0)), Stroke::new(2.0, theme::ACCENT)));
         }
-        paint_icon(p, c, 5.0, Icon::Down, if busy { theme::TEXT } else { theme::WEAK });
+        paint_icon(p, c, 6.5, Icon::Down, if busy { theme::TEXT } else { theme::WEAK });
         if busy {
             let b = rect.right_top() + vec2(-6.0, 6.0);
             p.circle_filled(b, 7.0, theme::ACCENT);
@@ -589,6 +589,22 @@ pub fn paste_into(ctx: &egui::Context, id: egui::Id) {
         ctx.request_repaint();
     } else {
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+}
+
+/// A description at the top of a page: its first lines, the rest behind "More" so what follows stays in reach.
+pub fn description(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, text: &str) {
+    let id = ui.make_persistent_id(("description", salt));
+    let open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color(), ui.available_width());
+    if !open {
+        job.wrap.max_rows = 4;
+    }
+    let galley = ui.painter().layout_job(job);
+    let cut = galley.elided;
+    ui.label(galley);
+    if (open || cut) && ui.link(if open { "Less" } else { "More" }).clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !open));
     }
 }
 

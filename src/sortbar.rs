@@ -57,7 +57,7 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// A card with a heading line.
 pub fn titled_card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     card(ui, |ui| {
-        ui.label(egui::RichText::new(title).strong().size(crate::theme::sized(ui, crate::theme::TITLE)));
+        ui.label(egui::RichText::new(title).strong().size(crate::theme::TITLE));
         ui.add_space(4.0);
         add(ui)
     })
@@ -158,9 +158,12 @@ pub fn activity_button(ui: &mut egui::Ui) {
     }
 }
 
-/// A frameless 44 point button showing one glyph (phone bars).
+/// Side of the icon buttons in app bars.
+pub const ICON: f32 = 44.0;
+
+/// A frameless button showing one glyph (app bars).
 pub fn icon_button(ui: &mut egui::Ui, glyph: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(glyph).size(crate::theme::HEADING)).frame(false).min_size(egui::vec2(44.0, 44.0)))
+    ui.add(egui::Button::new(egui::RichText::new(glyph).size(28.0)).frame(false).min_size(egui::vec2(ICON, ICON)))
 }
 
 /// A view's top bar: back, title, search, actions, options, then Activity at the right end. Wide windows: one
@@ -178,6 +181,7 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
     if !narrow {
         // Options go in the same sheet as on phones: inline they wrapped into three rows of unlabelled choices.
         ui.horizontal(|ui| {
+            ui.set_min_height(ICON);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 activity_button(ui);
                 if spec.sheet && icon(ui, "⚙").on_hover_text("Options").clicked() {
@@ -198,7 +202,7 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
         searching = false;
     } else {
     ui.horizontal(|ui| {
-        ui.set_min_height(44.0);
+        ui.set_min_height(ICON);
         if searching {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon(ui, "×").clicked() {
@@ -227,22 +231,109 @@ pub fn app_bar(ui: &mut egui::Ui, id: &str, spec: BarSpec, mut add: impl FnMut(&
     });
     }
     if open {
-        let screen = ui.ctx().content_rect();
-        let modal = egui::Modal::new(sheet_id.with("sheet")).show(ui.ctx(), |ui| {
-            ui.set_width((screen.width() - 48.0).min(480.0));
-            egui::ScrollArea::vertical().max_height(screen.height() * 0.7).show(ui, |ui| add(ui, Part::More));
-            ui.add_space(8.0);
-            ui.vertical_centered_justified(|ui| ui.button("Done").clicked()).inner
-        });
-        if modal.inner || modal.should_close() {
-            open = false;
-        }
+        open = !page(ui.ctx(), sheet_id.with("sheet"), "Options", |ui| add(ui, Part::More)).closed;
     }
     ui.data_mut(|d| {
         d.insert_temp(search_id, searching);
         d.insert_temp(sheet_id, open);
     });
     bar
+}
+
+/// What came out of a [`page`].
+pub struct Page<R> {
+    pub inner: R,
+    /// It has slid out after ‹, Back or Escape: stop showing it.
+    pub closed: bool,
+}
+
+/// Where the app leaves the screen insets [left, top, right, bottom] for pages drawn over everything.
+pub fn insets_id() -> egui::Id {
+    egui::Id::NULL.with("insets")
+}
+
+/// How long a [`page`] slides, in seconds.
+const SLIDE: f64 = 0.2;
+
+#[derive(Clone, Copy)]
+struct Slide {
+    opened: f64,
+    closing: Option<f64>,
+    /// Last frame it was shown in; a gap means it is opening again.
+    frame: u64,
+}
+
+/// A page over the whole window that slides in from the right, with ‹ and `title` above the scrolling `body`.
+/// Call it every frame while it is open. A modal underneath, so nothing behind it reacts.
+pub fn page<R>(ctx: &egui::Context, id: egui::Id, title: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> Page<R> {
+    let (now, frame) = (ctx.input(|i| i.time), ctx.cumulative_frame_nr());
+    let mut slide = ctx.data(|d| d.get_temp::<Slide>(id)).filter(|s| s.frame + 1 >= frame).unwrap_or(Slide { opened: now, closing: None, frame });
+    slide.frame = frame;
+    let done = |since: f64| ((now - since) / SLIDE).clamp(0.0, 1.0) as f32;
+    let shown = match slide.closing {
+        Some(since) => 1.0 - egui::emath::easing::cubic_in(done(since)),
+        None => egui::emath::easing::cubic_out(done(slide.opened)),
+    };
+    let screen = ctx.content_rect();
+    let dx = screen.width() * (1.0 - shown);
+    let [left, top, right, bottom] = ctx.data(|d| d.get_temp::<[f32; 4]>(insets_id())).unwrap_or_default();
+    let fill = ctx.global_style().visuals.panel_fill;
+    let area = egui::Modal::default_area(id).anchor(egui::Align2::LEFT_TOP, egui::vec2(dx, 0.0)).constrain(false).fade_in(false);
+    let modal = egui::Modal::new(id)
+        .area(area)
+        .frame(egui::Frame::NONE.fill(fill))
+        .backdrop_color(egui::Color32::from_black_alpha((100.0 * shown) as u8))
+        .show(ctx, |ui| {
+            ui.set_width(screen.width());
+            ui.set_height(screen.height());
+            let mut rect = screen.translate(egui::vec2(dx, 0.0));
+            rect.min += egui::vec2(left, top);
+            rect.max -= egui::vec2(right, bottom);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                let back = toolbar_frame(ui)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            let back = icon_button(ui, "‹").on_hover_text("Back").clicked();
+                            self::title(ui, title);
+                            back
+                        })
+                        .inner
+                    })
+                    .inner;
+                let inner = egui::Frame::NONE
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                            // A readable column in the middle of wide windows.
+                            let all = ui.available_rect_before_wrap();
+                            let column = all.shrink2(egui::vec2(((all.width() - 640.0) / 2.0).max(0.0), 0.0));
+                            let inner = ui.scope_builder(egui::UiBuilder::new().max_rect(column), body).inner;
+                            crate::keep_focus_visible(ui);
+                            inner
+                        })
+                        .inner
+                    })
+                    .inner;
+                (back, inner)
+            })
+            .inner
+        });
+    let (back, inner) = modal.inner;
+    let escape = || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if slide.closing.is_none() && (back || (modal.is_top_modal && !modal.any_popup_open && escape())) {
+        slide.closing = Some(now);
+    }
+    let closed = slide.closing.is_some_and(|since| now - since >= SLIDE);
+    if closed {
+        ctx.data_mut(|d| d.remove::<Slide>(id));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(id, slide));
+    }
+    if slide.closing.is_some() || shown < 1.0 {
+        ctx.request_repaint();
+    }
+    Page { inner, closed }
 }
 
 /// A view's search box: `wide` points wide on wide windows, the rest of the row on phones (keeping `keep` points
@@ -331,7 +422,7 @@ pub fn form(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
 pub fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, current: &mut T, options: &[(T, &str)]) {
     if !in_narrow_bar(ui) {
         for (v, label) in options {
-            ui.selectable_value(current, *v, *label);
+            ui.selectable_value(current, *v, egui::RichText::new(*label).size(crate::theme::NAV));
         }
         return;
     }
@@ -340,11 +431,81 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, current: &mut T, options: &[
     ui.horizontal(|ui| {
         for (v, label) in options {
             let b =
-                egui::Button::selectable(*current == *v, egui::RichText::new(*label).size(crate::theme::TITLE))
+                egui::Button::selectable(*current == *v, egui::RichText::new(*label).size(crate::theme::BODY))
                     .min_size(egui::vec2(w, 40.0));
             if ui.add_sized(egui::vec2(w, 40.0), b).clicked() {
                 *current = *v;
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_closes_after_sliding_out() {
+        let ctx = egui::Context::default();
+        let run = |time: f64, escape: bool| {
+            let mut input = egui::RawInput { time: Some(time), ..Default::default() };
+            if escape {
+                input.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+            }
+            let mut closed = false;
+            ctx.run_ui(input, |ui| closed = page(ui.ctx(), egui::Id::NULL.with("p"), "Page", |ui| ui.label("x")).closed).textures_delta.clear();
+            closed
+        };
+        assert!(!run(0.0, false) && !run(1.0, false), "stays open");
+        assert!(!run(1.1, true), "Escape starts the slide");
+        assert!(!run(1.2, false), "still sliding");
+        assert!(run(1.4, false), "gone");
+        assert!(!run(1.5, false), "opens again");
+    }
+
+    #[test]
+    fn a_tap_right_after_closing_reaches_the_view() {
+        let ctx = egui::Context::default();
+        let mut open = false;
+        let mut run = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                if ui.add_sized([100.0, 100.0], egui::Button::new("open")).clicked() {
+                    open = true;
+                }
+                if open {
+                    open = !page(ui.ctx(), egui::Id::NULL.with("p"), "Page", |ui| ui.label("x")).closed;
+                }
+            });
+            out.textures_delta.clear();
+            let again = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+            (open, again)
+        };
+        let tap = || {
+            let (pos, button, modifiers) = (egui::pos2(50.0, 50.0), egui::PointerButton::Primary, egui::Modifiers::NONE);
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button, pressed: true, modifiers },
+                egui::Event::PointerButton { pos, button, pressed: false, modifiers },
+                egui::Event::PointerGone,
+            ]
+        };
+        let escape = || vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        let mut t = 0.0;
+        // Frames as the app gets them: only while something asks for a repaint.
+        let mut settle = |events: Vec<egui::Event>| {
+            t += 1.0;
+            let (mut open, mut again) = run(t, events);
+            while again {
+                t += 0.05;
+                (open, again) = run(t, vec![]);
+            }
+            open
+        };
+        settle(vec![]);
+        for _ in 0..3 {
+            assert!(settle(tap()), "opens");
+            assert!(!settle(escape()), "closes");
+        }
+    }
 }
